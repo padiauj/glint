@@ -1,0 +1,2 @@
+// Icon shown by Explorer, the taskbar and the Start Menu shortcut.
+1 ICON "../../assets/icon.ico"

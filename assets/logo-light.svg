@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 234" aria-labelledby="title">
+  <title id="title">Glint</title>
+  <polygon id="bowl" fill="#202029" points="0,84 80,164 160,84 160,154 80,234 0,154" />
+  <polygon id="stroke" fill="#202029" points="79,0 79,72 38.5,112.5 2.5,76.5" />
+  <polygon id="spur" fill="#E95742" points="81,82 152,82 81,153" />
+</svg>

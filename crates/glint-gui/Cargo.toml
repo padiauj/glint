@@ -75,5 +75,8 @@ features = [
 [target.'cfg(windows)'.dependencies.winreg]
 version = "0.52"
 
+[build-dependencies]
+embed-resource = "3"
+
 [features]
 default = []
