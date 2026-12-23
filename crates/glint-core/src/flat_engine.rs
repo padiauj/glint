@@ -1133,7 +1133,8 @@ impl FlatEngine {
         }
     }
 
-    /// Search, returning up to `limit` records plus the total number of matches.
+    /// Search, returning up to `limit` records, most recently modified first,
+    /// plus the total number of matches.
     pub fn search_counted(&self, query: &SearchQuery, limit: usize) -> (Vec<SearchResult>, usize) {
         let p = query.plan();
         let needle = match p.kind {
@@ -1146,19 +1147,29 @@ impl FlatEngine {
         let plan = Self::plan(query, &needle);
 
         let inner = self.inner.read();
-        let mut out = Vec::new();
+        // (mtime, volume, entry). Entries without an mtime hold NO_TIME and sort last.
+        let newest_first = |a: &(i64, usize, u32), b: &(i64, usize, u32)| {
+            b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        };
+        let mut top = Vec::new();
         let mut total = 0usize;
-        let mut sc = Scratch::default();
-        for v in &inner.volumes {
-            let hits = v.search(&plan);
+        for (vi, v) in inner.volumes.iter().enumerate() {
+            let mut hits = v.search(&plan);
             total += hits.len();
-            let room = limit.saturating_sub(out.len());
-            out.extend(
-                hits.iter()
-                    .take(room)
-                    .map(|&i| SearchResult::new(v.record(i as usize, &mut sc), 0)),
-            );
+            if hits.len() > limit {
+                let key = |&i: &u32| (v.mtime[i as usize], vi, i);
+                hits.select_nth_unstable_by(limit, |a, b| newest_first(&key(a), &key(b)));
+                hits.truncate(limit);
+            }
+            top.extend(hits.into_iter().map(|i| (v.mtime[i as usize], vi, i)));
         }
+        top.sort_unstable_by(newest_first);
+        top.truncate(limit);
+        let mut sc = Scratch::default();
+        let out = top
+            .into_iter()
+            .map(|(_, vi, i)| SearchResult::new(inner.volumes[vi].record(i as usize, &mut sc), 0))
+            .collect();
         (out, total)
     }
 }
@@ -1199,7 +1210,15 @@ impl SearchEngine for FlatEngine {
                     None => v.create(event.file_id, parent, name, event.is_dir),
                 }
             }
+            ChangeKind::Modified => {}
             _ => return,
+        }
+        // Events carry no timestamps; the event itself is the latest activity
+        // on the entry, so it stands in for the mtime that recency sorting uses.
+        if !matches!(event.kind, ChangeKind::Deleted) {
+            if let Some(i) = v.id_map.get(event.file_id.as_u64()) {
+                v.mtime[i as usize] = Utc::now().timestamp_millis();
+            }
         }
         if event.sequence > 0 {
             if let Some(js) = v.info.journal_state.as_mut() {
@@ -1839,6 +1858,33 @@ mod tests {
         assert_eq!(res.len(), 3);
         assert_eq!(total, records().len());
         assert!(e.search_limited(&parse_query("rs").unwrap(), 0).is_empty());
+    }
+
+    #[test]
+    fn newest_first_across_volumes_and_changes() {
+        let at = |s| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        let other = VolumeInfo::new(VolumeId::new("VOL2"), "D:\\", "NTFS");
+        let e = FlatEngine::new();
+        e.add_volume_records(
+            &vol(),
+            vec![
+                rec(10, 5, "old.txt", "C:\\old.txt", false).with_modified(at(100)),
+                rec(11, 5, "undated.txt", "C:\\undated.txt", false),
+                rec(12, 5, "new.txt", "C:\\new.txt", false).with_modified(at(300)),
+            ],
+        );
+        let mut mid = rec(20, 5, "mid.txt", "D:\\mid.txt", false).with_modified(at(200));
+        mid.volume_id = other.id.clone();
+        e.add_volume_records(&other, vec![mid]);
+
+        let names = |limit| -> Vec<String> {
+            e.search_counted(&parse_query("").unwrap(), limit).0.into_iter().map(|r| r.record.name).collect()
+        };
+        assert_eq!(names(10), ["new.txt", "mid.txt", "old.txt", "undated.txt"]);
+        assert_eq!(names(2), ["new.txt", "mid.txt"]);
+
+        e.apply_change(ChangeEvent::created(vol().id, FileId::new(13), Some(FileId::new(5)), "fresh.txt".into(), false, 1));
+        assert_eq!(names(1), ["fresh.txt"]);
     }
 
     #[test]

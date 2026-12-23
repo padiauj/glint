@@ -61,6 +61,9 @@ pub struct GlintApp {
     /// `--build-index` was given: start building once the window is up.
     build_on_start: bool,
 
+    /// Installs new releases in the background (macOS app bundle only).
+    pub updater: Option<crate::update::Updater>,
+
     /// Which main view is showing
     pub view: View,
 
@@ -182,6 +185,7 @@ impl GlintApp {
             space_loaded: false,
             service_task: None,
             build_on_start: args.iter().any(|a| a == "--build-index"),
+            updater: crate::update::Updater::start(cc.egui_ctx.clone()),
             view: if disk_usage.is_some() { View::DiskUsage } else { View::Search },
             space,
 
@@ -365,6 +369,7 @@ impl GlintApp {
         }
     }
 
+    #[cfg(windows)]
     pub fn toggle_service(&mut self, ctx: &egui::Context) {
         let operation = match self.service_status {
             ServiceStatus::NotInstalled => "install",
@@ -451,7 +456,7 @@ impl eframe::App for GlintApp {
 
         handle_shortcuts(ctx, self);
 
-        ui::menu_bar(ctx, self);
+        ui::title_bar(ctx, self);
         match self.view {
             View::Search => {
                 ui::top_panel(ctx, self);
@@ -689,7 +694,22 @@ impl GlintApp {
 }
 
 fn configure_fonts(ctx: &egui::Context) {
-    let fonts = egui::FontDefinitions::default();
+    // The system UI font first; egui's own fonts stay behind it for the
+    // symbols it lacks.
+    let mut fonts = egui::FontDefinitions::default();
+    let system = if cfg!(target_os = "macos") {
+        Some("/System/Library/Fonts/SFNS.ttf")
+    } else if cfg!(windows) {
+        Some("C:\\Windows\\Fonts\\segoeui.ttf")
+    } else {
+        None
+    };
+    if let Some(bytes) = system.and_then(|path| std::fs::read(path).ok()) {
+        fonts.font_data.insert("system".into(), egui::FontData::from_owned(bytes).into());
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "system".into());
+        }
+    }
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();
@@ -708,7 +728,7 @@ fn handle_shortcuts(ctx: &egui::Context, app: &mut GlintApp) {
             app.search.clear();
         }
     }
-    if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Comma)) {
+    if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
         app.show_settings = !app.show_settings;
     }
 }

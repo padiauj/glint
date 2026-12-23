@@ -16,6 +16,23 @@ Glint is an open source Rust-based file search tool inspired by [Voidtools Every
 
 ## Installation
 
+### macOS App
+
+Download `Glint-macos.zip` from the [latest release](https://github.com/padiauj/glint/releases/latest),
+unzip it and move `Glint.app` to `/Applications`. Releases are signed with a Developer ID and
+notarized by Apple.
+
+The app updates itself: a few seconds after launch, and every 6 hours after that, it checks for a
+newer release, installs it in the background and shows **Restart to update** in the status bar.
+Quitting and reopening also picks up the new version. Only builds signed with Glint's Developer ID
+are installed. Set `GLINT_NO_UPDATE=1` to turn this off.
+
+The bundle includes the CLI. To keep it updated along with the app, link it onto your `PATH`:
+
+```bash
+ln -s /Applications/Glint.app/Contents/MacOS/glint /usr/local/bin/glint
+```
+
 ### From Source
 
 ```bash
@@ -268,6 +285,31 @@ Contributions are welcome! Please:
 3. Make your changes
 4. Run tests: `cargo test --all`
 5. Submit a pull request
+
+### Releasing
+
+Releases are signed and notarized in CI with secrets in the GitHub environment `release`. Set them
+up once, from your own terminal (keys go straight from files into `gh secret set`):
+
+```bash
+scripts/release-secrets.sh environment
+scripts/release-secrets.sh certificate-request   # then create the Developer ID certificate it describes
+scripts/release-secrets.sh certificate ~/Downloads/developerID_application.cer
+scripts/release-secrets.sh notary ~/.appstoreconnect/private_keys/AuthKey_<ID>.p8 <issuer ID>
+```
+
+To release, set the new version in the workspace `Cargo.toml`, run `cargo check` to update `Cargo.lock`,
+commit, then tag and push:
+
+```bash
+git tag v0.2.0
+git push origin main v0.2.0
+```
+
+The `Release` workflow checks that the tag matches the version, builds a universal `Glint.app`
+with `scripts/bundle-macos.sh`, signs and notarizes it, and publishes it as `Glint-macos.zip`. Installed apps pick it up
+within 6 hours, or on their next launch. Run the script locally to build the same bundle into
+`dist/`.
 
 ## License
 

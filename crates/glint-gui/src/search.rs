@@ -42,7 +42,6 @@ pub struct SearchState {
     last_files_only: bool,
     last_dirs_only: bool,
     last_use_regex: bool,
-    last_index_generation: u64,
 
     // Async search worker
     req_tx: Sender<SearchRequest>,
@@ -86,14 +85,14 @@ impl SearchState {
             scroll_to_selected: false,
             error: None,
             engine,
-            dirty: false,
+            // An empty query lists the most recent files, so run it at startup.
+            dirty: true,
             last_input_at: Instant::now(),
             debounce: Duration::from_millis(120),
             last_query: String::new(),
             last_files_only: false,
             last_dirs_only: false,
             last_use_regex: false,
-            last_index_generation: 0,
             req_tx,
             done_rx,
             in_flight: false,
@@ -109,11 +108,6 @@ impl SearchState {
         self.mark_dirty();
     }
 
-    fn current_generation(&self) -> u64 {
-        // The index's last-update time changes whenever its contents do.
-        self.engine.stats().last_updated.map(|t| t.timestamp_millis() as u64).unwrap_or(0)
-    }
-
     pub fn is_in_flight(&self) -> bool {
         self.in_flight
     }
@@ -123,40 +117,14 @@ impl SearchState {
         self.last_input_at = Instant::now();
     }
 
-    pub fn should_search(&self, index_generation: u64) -> bool {
-        if self.in_flight {
-            return false;
-        }
-        if self.query.len() < 2 {
-            return false;
-        }
-
-        if !self.dirty {
-            return false;
-        }
-
-        if self.last_input_at.elapsed() < self.debounce {
-            return false;
-        }
-
-        // If the index changed since last run, allow search
-        if index_generation != self.last_index_generation {
-            return true;
-        }
-
-        // If inputs changed since last run, allow search
-        if self.query != self.last_query
-            || self.files_only != self.last_files_only
-            || self.dirs_only != self.last_dirs_only
-            || self.use_regex != self.last_use_regex
-        {
-            return true;
-        }
-
-        false
+    /// Whether a requested search is due: anything that changes the results
+    /// marks the state dirty, and typing is debounced.
+    pub fn should_search(&self) -> bool {
+        !self.in_flight && self.dirty && self.last_input_at.elapsed() >= self.debounce
     }
 
     pub fn search(&mut self) {
+        self.dirty = false;
         self.error = None;
 
         // Build query
@@ -187,6 +155,10 @@ impl SearchState {
         }
         if self.dirs_only {
             query = query.with_filter(glint_core::search::SearchFilter::DirsOnly);
+        }
+        // With nothing typed, show recent files; directory mtimes only echo them.
+        if self.query.is_empty() && !self.dirs_only {
+            query = query.with_filter(glint_core::search::SearchFilter::FilesOnly);
         }
 
         // If the new query is a simple extension of the previous query and filters are unchanged,
@@ -271,8 +243,6 @@ impl SearchState {
                 self.last_files_only = self.files_only;
                 self.last_dirs_only = self.dirs_only;
                 self.last_use_regex = self.use_regex;
-                self.last_index_generation = self.current_generation();
-                self.dirty = false;
             }
         }
     }
@@ -281,6 +251,7 @@ impl SearchState {
         self.results.clear();
         self.selected = 0;
         self.error = None;
+        self.mark_dirty();
     }
 
     pub fn select_previous(&mut self) {

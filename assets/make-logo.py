@@ -4,7 +4,8 @@
 
 Writes, next to this file: logo.svg (single colour, follows the text colour),
 logo-light.svg / logo-dark.svg (coloured, for light / dark backgrounds),
-icon.png and icon.ico (the app icon), and ../icon.svg (the app icon as vector).
+icon.png and icon.ico (the app icon), Glint.icns (the macOS app icon), and
+../icon.svg (the app icon as vector).
 
 The mark is a "G" made of three pieces on a 45-degree grid:
 
@@ -63,14 +64,21 @@ def icon_svg():
     )
 
 
-def icon_png(size, supersample=8):
-    """The app icon as pixels. The tile fills the canvas: at 16 px there is
-    nothing to spare for a margin."""
+# macOS draws app icons on a grid: the tile is 824 of the 1024 px canvas, and
+# the Dock and Finder expect that margin, so a full-bleed tile looks too big.
+MAC_MARGIN = 100 / 1024
+
+
+def icon_png(size, supersample=8, margin=0.0):
+    """The app icon as pixels. By default the tile fills the canvas: at 16 px
+    there is nothing to spare for a margin (Windows icons have none)."""
     s = size * supersample
     im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle([0, 0, s - 1, s - 1], radius=s * 0.22, fill=PAPER)
-    scale = s * 0.70 / HEIGHT
+    m = s * margin
+    tile = s - 2 * m
+    d.rounded_rectangle([m, m, s - 1 - m, s - 1 - m], radius=tile * 0.22, fill=PAPER)
+    scale = tile * 0.70 / HEIGHT
     dx, dy = (s - WIDTH * scale) / 2, (s - HEIGHT * scale) / 2
     for _, poly, color in PIECES:
         d.polygon([(x * scale + dx, y * scale + dy) for x, y in poly], fill=color or INK)
@@ -86,7 +94,9 @@ def main():
     sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
     frames = [icon_png(n) for n in sizes]
     frames[-1].save(HERE / "icon.ico", format="ICO", append_images=frames[:-1], sizes=[(n, n) for n in sizes])
-    print("wrote logo.svg, logo-light.svg, logo-dark.svg, icon.png, icon.ico and ../icon.svg")
+    mac = [icon_png(n, margin=MAC_MARGIN) for n in (16, 32, 64, 128, 256, 512, 1024)]
+    mac[-1].save(HERE / "Glint.icns", format="ICNS", append_images=mac[:-1])
+    print("wrote logo.svg, logo-light.svg, logo-dark.svg, icon.png, icon.ico, Glint.icns and ../icon.svg")
 
 
 if __name__ == "__main__":

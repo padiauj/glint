@@ -1,0 +1,89 @@
+# Publishes a GitHub release when a version tag (v1.2.3) is pushed: a universal Glint.app, signed with the
+# Developer ID and notarized, as Glint-macos.zip. Installed apps update themselves from the newest release and
+# only accept code signed by the same team (crates/glint-gui/src/update.rs).
+#
+# The environment `release` (deployments from v* tags only) holds the following; scripts/release-secrets.sh sets them:
+#   secrets  MACOS_CERTIFICATE_P12        base64 of the Developer ID Application certificate with its key (.p12)
+#            MACOS_CERTIFICATE_PASSWORD   its password
+#            APPLE_NOTARY_KEY             base64 of an App Store Connect API key (.p8), for notarytool
+#            APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER
+#   vars     MACOS_SIGN_IDENTITY          e.g. "Developer ID Application: Umesh Padia (3GBF25B7VM)"
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  macos:
+    runs-on: macos-14
+    environment: release
+    # A team's first notarizations can wait in Apple's queue for hours.
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      # A throwaway keychain with the certificate, and the notary key as a file, under the runner's temp directory.
+      - name: Install signing keys
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          if [ -z "$CERTIFICATE" ] || [ -z "$NOTARY_KEY" ]; then
+            echo "::error::Signing secrets are missing; run scripts/release-secrets.sh"
+            exit 1
+          fi
+          keys="$RUNNER_TEMP/keys"
+          mkdir -m 700 "$keys"
+          keychain="$keys/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$keys/certificate.p12"
+          printf '%s' "$NOTARY_KEY" | base64 --decode > "$keys/notary.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$keys/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          # shellcheck disable=SC2046 # one argument per existing keychain
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$keys/certificate.p12"
+
+      - name: Build, sign and notarize
+        env:
+          SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: NOTARY_KEY="$RUNNER_TEMP/keys/notary.p8" scripts/bundle-macos.sh
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # A re-run after a failed upload replaces the asset of the existing release.
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/Glint-macos.zip --title "Glint $GITHUB_REF_NAME" --generate-notes ||
+            gh release upload "$GITHUB_REF_NAME" dist/Glint-macos.zip --clobber
+
+      - name: Remove signing keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/keys/signing.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/keys"

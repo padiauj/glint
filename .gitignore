@@ -24,3 +24,6 @@ target
 .github/c*
 # Log written by glint-gui into its working directory
 glint-debug.log
+
+# Built by scripts/bundle-macos.sh
+dist

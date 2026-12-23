@@ -16,6 +16,7 @@ editing the outputs:
 | `logo-light.svg`, `logo-dark.svg` | coloured, for light and dark backgrounds |
 | `icon.png` | window icon, embedded in `glint-gui` |
 | `icon.ico` | executable icon (Explorer, taskbar, Start Menu), embedded by `crates/glint-gui/build.rs` |
+| `Glint.icns` | macOS app icon (Dock, Finder), copied into `Glint.app/Contents/Resources`; drawn on the macOS grid, with a margin around the tile |
 | `../icon.svg` | the app icon as vector |
 
 The mark this was traced from is an existing design and belongs to its owner. Treat it as a placeholder: replace it

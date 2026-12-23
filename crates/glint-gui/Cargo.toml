@@ -47,6 +47,9 @@ open = "5.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+# Comparing release versions for self-update
+semver = "1"
+
 [target.'cfg(windows)'.dependencies]
 glint-backend-ntfs = { path = "../glint-backend-ntfs" }
 

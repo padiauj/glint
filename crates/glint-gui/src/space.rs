@@ -420,7 +420,11 @@ fn reveal_in_explorer(path: &str) {
     {
         let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path)).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let parent = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
         let _ = open::that(parent.unwrap_or_else(|| path.into()));
@@ -640,7 +644,7 @@ fn context_menu(response: &egui::Response, idx: &SpaceIndex, node: u32, action: 
             *action = Some(Action::Open(node));
             ui.close_menu();
         }
-        if ui.button("Show in Explorer").clicked() {
+        if ui.button(format!("Show in {}", crate::ui::file_manager())).clicked() {
             *action = Some(Action::Reveal(node));
             ui.close_menu();
         }
