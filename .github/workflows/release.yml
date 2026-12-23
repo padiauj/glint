@@ -19,7 +19,7 @@ permissions: {}
 
 jobs:
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     environment: release
     # A team's first notarizations can wait in Apple's queue for hours.
     timeout-minutes: 240
