@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 glint-core = { path = "../glint-core" }
-glint-backend-ntfs = { path = "../glint-backend-ntfs" }
 anyhow.workspace = true
 thiserror.workspace = true
 clap.workspace = true
@@ -28,6 +27,15 @@ serde_json.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+glint-backend-ntfs = { path = "../glint-backend-ntfs" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+glint-backend-macos = { path = "../glint-backend-macos" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"

@@ -121,6 +121,9 @@ pub struct FileRecord {
     /// File size in bytes (None for directories or if unavailable)
     pub size: Option<u64>,
 
+    /// Bytes allocated on disk (None for directories or if unavailable)
+    pub allocated: Option<u64>,
+
     /// Last modification time
     pub modified: Option<DateTime<Utc>>,
 
@@ -152,6 +155,7 @@ impl FileRecord {
             path_lower,
             is_dir,
             size: None,
+            allocated: None,
             modified: None,
             created: None,
         }

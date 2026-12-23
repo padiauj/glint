@@ -6,6 +6,7 @@ resolver = "2"
 members = [
     "crates/glint-core",
     "crates/glint-backend-ntfs",
+    "crates/glint-backend-macos",
     "crates/glint-cli",
     "crates/glint-gui",
 ]

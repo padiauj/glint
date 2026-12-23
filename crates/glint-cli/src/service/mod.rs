@@ -8,10 +8,10 @@
 //!
 //! The other subcommands install and control it.
 
-pub mod daemon;
 mod pipe;
 mod scm;
 
+use crate::daemon;
 use clap::Subcommand;
 use glint_backend_ntfs::NtfsBackend;
 use glint_core::ipc::{self, RemoteEngine};

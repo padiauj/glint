@@ -146,6 +146,10 @@ impl IdMap {
 struct Volume {
     info: VolumeInfo,
     needs_rescan: bool,
+    /// Path separator: `/` for volumes mounted at a Unix path, else `\`.
+    sep: u8,
+    /// A directory was deleted since the last [`Volume::prune_orphans`].
+    orphans: bool,
 
     ids: Vec<u64>,
     /// Parent entry index, or prefix index when `F_ROOT` is set.
@@ -184,6 +188,14 @@ struct Scratch {
     stack: Vec<u32>,
 }
 
+fn path_sep(info: &VolumeInfo) -> u8 {
+    if info.mount_point.starts_with('/') {
+        b'/'
+    } else {
+        b'\\'
+    }
+}
+
 fn mount_dir(info: &VolumeInfo) -> String {
     let m = info.mount_point.trim_end_matches(['\\', '/']);
     if info.mount_point.starts_with('/') {
@@ -196,6 +208,8 @@ fn mount_dir(info: &VolumeInfo) -> String {
 impl Volume {
     fn empty(info: VolumeInfo) -> Self {
         Volume {
+            sep: path_sep(&info),
+            orphans: false,
             info,
             needs_rescan: false,
             ids: Vec::new(),
@@ -338,9 +352,10 @@ impl Volume {
             };
             let flags = if r.is_dir { F_DIR } else { 0 };
             let size = if r.is_dir { NO_SIZE } else { r.size.unwrap_or(NO_SIZE) };
+            let alloc = if r.is_dir { NO_SIZE } else { r.allocated.unwrap_or(NO_SIZE) };
             let mtime = r.modified.map_or(NO_TIME, |t| t.timestamp_millis());
             if v
-                .push(r.id.as_u64(), &r.name, &lower, flags, NONE, size, NO_SIZE, mtime)
+                .push(r.id.as_u64(), &r.name, &lower, flags, NONE, size, alloc, mtime)
                 .is_none()
             {
                 tracing::error!(
@@ -412,7 +427,7 @@ impl Volume {
         }
         for (k, &e) in sc.stack.iter().rev().enumerate() {
             if k > 0 {
-                sc.buf.push(b'\\');
+                sc.buf.push(self.sep);
             }
             let e = e as usize;
             sc.buf
@@ -441,6 +456,7 @@ impl Volume {
             path: self.path_string(i, false, sc),
             is_dir: self.flags[i] & F_DIR != 0,
             size: Some(self.size[i]).filter(|&s| s != NO_SIZE),
+            allocated: Some(self.alloc[i]).filter(|&s| s != NO_SIZE),
             modified: Some(self.mtime[i])
                 .filter(|&t| t != NO_TIME)
                 .and_then(DateTime::<Utc>::from_timestamp_millis),
@@ -643,9 +659,54 @@ impl Volume {
 
     fn delete(&mut self, id: FileId) {
         if let Some(i) = self.id_map.get(id.as_u64()) {
+            self.orphans |= self.flags[i as usize] & F_DIR != 0;
             self.tombstone(i as usize);
             self.id_map.remove(id.as_u64());
         }
+    }
+
+    /// Delete whatever is still listed inside deleted directories.
+    fn prune_orphans(&mut self) -> usize {
+        if !std::mem::take(&mut self.orphans) {
+            return 0;
+        }
+        const UNKNOWN: u8 = 0;
+        const REACHABLE: u8 = 1;
+        const ORPHANED: u8 = 2;
+        let mut state = vec![UNKNOWN; self.len()];
+        let mut chain = Vec::new();
+        let mut doomed = Vec::new();
+        for i in 0..self.len() {
+            if !self.live(i) || state[i] != UNKNOWN {
+                continue;
+            }
+            chain.clear();
+            let mut j = i;
+            let verdict = loop {
+                if state[j] != UNKNOWN {
+                    break state[j];
+                }
+                if !self.live(j) {
+                    break ORPHANED;
+                }
+                chain.push(j);
+                if self.flags[j] & F_ROOT != 0 || chain.len() >= MAX_DEPTH {
+                    break REACHABLE;
+                }
+                j = self.parent[j] as usize;
+            };
+            for &k in &chain {
+                state[k] = verdict;
+            }
+            if verdict == ORPHANED {
+                doomed.extend_from_slice(&chain);
+            }
+        }
+        for &k in &doomed {
+            self.tombstone(k);
+            self.id_map.remove(self.ids[k]);
+        }
+        doomed.len()
     }
 
     /// Drop tombstones and rebuild the columns.
@@ -930,6 +991,7 @@ impl FlatEngine {
         {
             let mut inner = self.inner.write();
             for v in &mut inner.volumes {
+                v.prune_orphans();
                 if v.deleted > 1024 && v.deleted * 8 > v.len() as u64 {
                     v.compact();
                 }
@@ -987,6 +1049,24 @@ impl FlatEngine {
                 js.last_usn = next_usn;
             }
         }
+    }
+
+    /// Delete entries left inside deleted directories, returning how many.
+    ///
+    /// A change feed may report a directory's deletion without its contents
+    /// (FSEvents history keeps one event per path), so call this once a burst
+    /// of changes has been applied. It is a no-op unless a directory was
+    /// deleted since the last call.
+    pub fn prune_orphans(&self) -> usize {
+        if !self.inner.read().volumes.iter().any(|v| v.orphans) {
+            return 0;
+        }
+        let mut inner = self.inner.write();
+        let pruned: usize = inner.volumes.iter_mut().map(Volume::prune_orphans).sum();
+        if pruned > 0 {
+            self.touch(&mut inner);
+        }
+        pruned
     }
 
     /// Fill in file sizes for a volume. Returns the number of files updated.
@@ -1340,23 +1420,30 @@ impl SpaceIndex {
     /// Resolve a path such as `C:\Users\me` to a directory node.
     /// `Some(None)` is the volume root; `None` means "not in this volume".
     pub fn find_dir(&self, path: &str) -> Option<Option<u32>> {
-        let norm = path.replace('/', "\\").to_lowercase();
-        let mount = self.mount().to_lowercase();
-        let rest = if norm == mount.trim_end_matches('\\') {
-            ""
-        } else {
-            norm.strip_prefix(&mount)?
-        };
-        let mut cur = None;
-        for part in rest.split('\\').filter(|p| !p.is_empty()) {
-            let next = self
-                .entries(cur)
+        let sep = path_sep(&self.volume) as char;
+        let norm = path.replace(['/', '\\'], sep.encode_utf8(&mut [0; 4])).to_lowercase();
+        let norm = norm.trim_end_matches(sep);
+        if norm == self.mount().to_lowercase().trim_end_matches(sep) {
+            return Some(None);
+        }
+        // Top-level entries carry their own parent directory: usually the
+        // mount point, but not always (macOS shows /Users from the data volume).
+        let (mut cur, rest) = self.roots().iter().find_map(|&r| {
+            if !self.is_dir(r) {
+                return None;
+            }
+            let top = format!("{}{}", self.prefixes[self.parent[r as usize] as usize], self.name(r)).to_lowercase();
+            let rest = norm.strip_prefix(top.as_str())?;
+            (rest.is_empty() || rest.starts_with(sep)).then_some((r, rest))
+        })?;
+        for part in rest.split(sep).filter(|p| !p.is_empty()) {
+            cur = self
+                .children(cur)
                 .iter()
                 .copied()
                 .find(|&c| self.is_dir(c) && self.name(c).to_lowercase() == part)?;
-            cur = Some(next);
         }
-        Some(cur)
+        Some(Some(cur))
     }
 
     /// Whether any file sizes are known at all.
@@ -1432,9 +1519,10 @@ impl SpaceIndex {
         } else {
             String::new()
         };
+        let sep = path_sep(&self.volume) as char;
         for (k, &e) in chain.iter().rev().enumerate() {
             if k > 0 {
-                out.push('\\');
+                out.push(sep);
             }
             out.push_str(&self.name(e));
         }
@@ -1891,6 +1979,51 @@ mod tests {
         let a = e.space_index(&v, SizeMetric::Allocated).unwrap();
         assert_eq!(a.grand_total, 4096 * 4 + 8192);
         assert_eq!(a.name(a.roots()[0]), "Users");
+    }
+
+    /// A macOS data volume: `/` separators, and a firmlinked folder (`/Users`)
+    /// that is listed at the top level although it lives under the mount point.
+    #[test]
+    fn unix_volume_paths_firmlinks_and_orphans() {
+        let data = VolumeInfo::new(VolumeId::new("data"), "/System/Volumes/Data", "APFS");
+        let v = data.id.clone();
+        let mut users = FileRecord::new(FileId::new(10), None, v.clone(), "Users".into(), "/Users".into(), true);
+        users.parent_id = None;
+        let mut big = FileRecord::new(FileId::new(13), Some(FileId::new(12)), v.clone(), "big.bin".into(), String::new(), false);
+        big.size = Some(100);
+        big.allocated = Some(4096);
+        let records = vec![
+            users,
+            FileRecord::new(FileId::new(11), Some(FileId::new(10)), v.clone(), "me".into(), String::new(), true),
+            FileRecord::new(FileId::new(12), Some(FileId::new(11)), v.clone(), "proj".into(), String::new(), true),
+            big,
+            FileRecord::new(FileId::new(14), Some(FileId::new(2)), v.clone(), ".fseventsd".into(), "/System/Volumes/Data/.fseventsd".into(), true),
+        ];
+        let e = FlatEngine::new();
+        e.add_volume_records(&data, records);
+
+        assert_eq!(paths(&e, "big"), vec!["/Users/me/proj/big.bin"]);
+        assert_eq!(paths(&e, "fseventsd"), vec!["/System/Volumes/Data/.fseventsd"]);
+        assert_eq!(paths(&e, "path: users/me/"), vec!["/Users/me/proj", "/Users/me/proj/big.bin"]);
+        assert_eq!(e.search(&parse_query("big").unwrap())[0].record.allocated, Some(4096));
+
+        let s = e.space_index(&v, SizeMetric::Allocated).unwrap();
+        let proj = s.find_dir("/Users/me/proj/").unwrap().unwrap();
+        assert_eq!(s.path(proj), "/Users/me/proj");
+        assert_eq!(s.total(proj), 4096);
+        assert_eq!(s.find_dir("/System/Volumes/Data"), Some(None));
+        assert!(s.find_dir("/System/Volumes/Data/.fseventsd").unwrap().is_some());
+        assert_eq!(s.find_dir("/Users/nobody"), None);
+        assert_eq!(s.find_dir("/Usersx"), None);
+
+        // A directory deleted without its contents being reported: pruning
+        // removes everything that was inside it.
+        e.apply_change(ChangeEvent::deleted(v.clone(), FileId::new(11), None, String::new(), true, 1));
+        assert_eq!(paths(&e, "").len(), 4);
+        assert_eq!(e.prune_orphans(), 2);
+        assert_eq!(paths(&e, ""), vec!["/System/Volumes/Data/.fseventsd", "/Users"]);
+        assert_eq!(e.stats().total_entries(), 2);
+        assert_eq!(e.prune_orphans(), 0);
     }
 
     #[test]

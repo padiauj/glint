@@ -25,6 +25,9 @@
 
 mod app;
 mod commands;
+mod daemon;
+mod platform;
+#[cfg(windows)]
 mod service;
 mod tui;
 
@@ -134,6 +137,7 @@ enum Commands {
 
     /// Install, control or run the background service that keeps the index
     /// current and answers searches instantly
+    #[cfg(windows)]
     Service {
         #[command(subcommand)]
         command: service::ServiceCommand,
@@ -171,6 +175,7 @@ fn main() -> anyhow::Result<()> {
     let local = cli.local;
 
     // The service sets up its own logging (to a file when run by Windows).
+    #[cfg(windows)]
     if let Commands::Service { command } = cli.command {
         return service::run(command);
     }
@@ -215,6 +220,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Status => commands::status::run(config, local),
         Commands::Watch { foreground } => commands::watch::run(config, local, foreground),
         Commands::Du { path, top, logical, verify } => commands::du::run(config, local, path, top, logical, verify),
+        #[cfg(windows)]
         Commands::Service { .. } => unreachable!("handled above"),
         Commands::Clear { yes } => commands::clear::run(config, yes),
     }

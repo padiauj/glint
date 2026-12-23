@@ -50,6 +50,12 @@ serde_json = "1.0"
 [target.'cfg(windows)'.dependencies]
 glint-backend-ntfs = { path = "../glint-backend-ntfs" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+glint-backend-macos = { path = "../glint-backend-macos" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Windows-specific for installer and service
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"

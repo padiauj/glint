@@ -66,8 +66,11 @@ pub fn run(config: Config, local: bool) -> anyhow::Result<()> {
         let coverage = app.size_coverage(&vol.info.id);
         if coverage > 0.0 {
             println!("    File sizes: known for {:.1}% of files", coverage * 100.0);
-        } else {
+        } else if vol.record_count > 0 {
+            #[cfg(windows)]
             println!("    File sizes: none (run 'glint index --force' as Administrator)");
+            #[cfg(not(windows))]
+            println!("    File sizes: none");
         }
 
         if let Some(ref js) = vol.journal_state {

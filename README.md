@@ -1,13 +1,14 @@
 # Glint 🔍
 
-**Extremely fast file name search across local NTFS volumes**
+**Extremely fast file name search across local NTFS (Windows) and APFS/HFS+ (macOS) volumes**
 
 Glint is an open source Rust-based file search tool inspired by [Voidtools Everything](https://www.voidtools.com/)'s functionality, designed to provide near-instant file searches across millions of files.
 
 ## Features
 
 - ⚡ **Lightning Fast Search**: Indexes millions of files in seconds using NTFS MFT (Master File Table)
-- 🔄 **Real-time Updates**: Monitors the USN Change Journal for instant index updates
+- 🍎 **macOS**: Lists whole volumes from the filesystem catalog with `searchfs(2)` (no directory walk, no special permissions)
+- 🔄 **Real-time Updates**: Monitors the USN Change Journal (Windows) or FSEvents (macOS) for instant index updates
 - 🎯 **Flexible Queries**: Supports substring, wildcard, and regex patterns
 - 🖥️ **Interactive TUI**: Beautiful terminal interface with real-time search
 - 📦 **Portable Index**: Compressed index file for quick startup
@@ -23,11 +24,13 @@ cd glint
 cargo build --release
 ```
 
-The binary will be at `target/release/glint.exe`.
+The binary will be at `target/release/glint.exe` (`target/release/glint` on macOS).
 
 ### Requirements
 
-- Windows 10/11 (NTFS backend)
+- Windows 10/11 (NTFS backend), or
+- macOS 10.15 or later (APFS and HFS+ backend). The background service is Windows-only for now;
+  on macOS, `glint watch` keeps the index current.
 
 ## Usage
 
@@ -203,6 +206,12 @@ crates/
 │   ├── usn.rs            # USN journal monitoring
 │   └── volume.rs         # Volume discovery
 │
+├── glint-backend-macos/  # macOS APFS/HFS+ backend
+│   ├── attrs.rs          # searchfs catalog scan, lookups by file id
+│   ├── scan.rs           # Paths from parent links
+│   ├── volumes.rs        # Volume discovery, firmlinks (/Users -> data volume)
+│   └── watch.rs          # FSEvents monitoring
+│
 └── glint-cli/            # CLI and TUI
     ├── commands/         # CLI commands
     └── tui/              # Terminal UI
@@ -246,6 +255,9 @@ For best performance, run Glint as Administrator or grant "Perform Volume Mainte
 - USN Change Journal access (real-time updates)
 
 Without elevation, Glint falls back to slower but functional methods.
+
+On macOS no special permissions are needed: the catalog scan lists every entry, including
+folders that privacy protection hides from a directory walk.
 
 ## Contributing
 

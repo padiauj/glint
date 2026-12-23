@@ -18,15 +18,28 @@ mod search;
 mod service;
 mod settings;
 mod space;
+mod space_tree;
 mod ui;
 
 use app::GlintApp;
 use eframe::egui;
 use std::env;
 
+/// Where `glint-debug.log` goes: the current directory, except on macOS,
+/// where an app opened from Finder runs in `/` and logs go to ~/Library/Logs.
+fn log_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(dirs) = directories::BaseDirs::new() {
+        let dir = dirs.home_dir().join("Library/Logs/Glint");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::path::PathBuf::from(".")
+}
+
 fn main() -> eframe::Result<()> {
-    // Initialize logging to a file in the current directory
-    let file_appender = tracing_appender::rolling::never(".", "glint-debug.log");
+    let file_appender = tracing_appender::rolling::never(log_dir(), "glint-debug.log");
     let (nb_writer, _guard) = tracing_appender::non_blocking(file_appender);
     tracing_subscriber::fmt()
         .with_env_filter(

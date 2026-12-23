@@ -1469,6 +1469,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "glint-backend-macos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "core-foundation-sys",
+ "crossbeam-channel",
+ "glint-core",
+ "libc",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "glint-backend-ntfs"
 version = "0.1.0"
 dependencies = [
@@ -1494,8 +1508,10 @@ dependencies = [
  "crossbeam-channel",
  "crossterm",
  "directories",
+ "glint-backend-macos",
  "glint-backend-ntfs",
  "glint-core",
+ "libc",
  "parking_lot",
  "ratatui",
  "serde",
@@ -1550,8 +1566,10 @@ dependencies = [
  "eframe",
  "egui_extras",
  "fst",
+ "glint-backend-macos",
  "glint-backend-ntfs",
  "glint-core",
+ "libc",
  "open",
  "parking_lot",
  "rfd",

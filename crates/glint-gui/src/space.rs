@@ -1,14 +1,16 @@
 //! Disk usage view: what is taking up space on a volume.
 //!
-//! The left side lists the current folder's contents, largest first; the right
-//! side is a treemap in which every rectangle's area is proportional to the
-//! space it uses, nested folder inside folder.
+//! The left side is a folder tree of the current folder, largest first; the
+//! right side is a treemap in which every rectangle's area is proportional to
+//! the space it uses, nested folder inside folder. Clicking in the treemap
+//! reveals the entry in the tree.
 //!
 //! All the numbers come from a [`SpaceIndex`] snapshot, which the engine
 //! derives from the file index (sizes are read from the NTFS MFT at indexing
 //! time, so there is no directory walk here at all).
 
 use crate::app::{format_number, format_size, GlintApp};
+use crate::space_tree::{Row, Tree};
 use crossbeam_channel::{bounded, Receiver};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use glint_core::{FlatEngine, SearchEngine, SizeMetric, SpaceIndex, VolumeId};
@@ -104,6 +106,11 @@ pub struct SpaceState {
     menu_node: Option<u32>,
     /// Whether that menu was showing on the last frame.
     menu_open: bool,
+    tree: Tree,
+    /// Tree line to scroll into view on the next frame.
+    scroll_to: Option<u32>,
+    /// Tree lines on screen in the last frame.
+    list_visible: std::ops::Range<usize>,
 }
 
 impl SpaceState {
@@ -117,6 +124,33 @@ impl SpaceState {
         self.selected = None;
         self.menu_node = None;
         self.tiles_key = None;
+        self.tree.reset_reveal();
+    }
+
+    /// What an action does to the view (anything beyond it, such as opening
+    /// a file, is up to the caller). `list_width` is the tree panel's width.
+    fn apply(&mut self, idx: &SpaceIndex, action: &Action, list_width: f32) {
+        match *action {
+            Action::Enter(node) if idx.is_dir(node) => self.set_cwd(Some(node)),
+            Action::Up => {
+                if let Some(cwd) = self.cwd {
+                    self.set_cwd(idx.parent(cwd));
+                    self.select(idx, cwd, list_width);
+                }
+            }
+            Action::Goto(dir) => self.set_cwd(dir),
+            Action::Select(node) => self.select(idx, node, list_width),
+            Action::Toggle(node) => self.tree.toggle(node),
+            Action::ShowElided => self.tree.show_elided(),
+            Action::Enter(_) | Action::Open(_) | Action::Reveal(_) | Action::Copy(_) => {}
+        }
+    }
+
+    /// Select an entry and bring it into view in the tree.
+    fn select(&mut self, idx: &SpaceIndex, node: u32, list_width: f32) {
+        self.selected = Some(node);
+        self.tree.reveal(idx, self.cwd, node, max_tree_depth(list_width));
+        self.scroll_to = Some(node);
     }
 
     /// Make sure a snapshot matching the engine's current contents exists or
@@ -131,6 +165,9 @@ impl SpaceState {
                         .goto
                         .take()
                         .or_else(|| self.index.as_ref().zip(self.cwd).map(|(i, d)| i.path(d)));
+                    if let (Some(old), Some(new)) = (&self.index, &fresh) {
+                        self.tree.remap(old, new);
+                    }
                     self.index = fresh;
                     let dir = here.and_then(|p| self.index.as_ref()?.find_dir(&p)).flatten();
                     self.set_cwd(dir);
@@ -141,8 +178,11 @@ impl SpaceState {
         }
 
         let volumes = engine.volume_states();
+        if let Some(v) = self.goto.as_deref().and_then(|p| volume_containing(p, &volumes)) {
+            self.volume = Some(v);
+        }
         if !volumes.iter().any(|v| Some(&v.info.id) == self.volume.as_ref()) {
-            self.volume = volumes.first().map(|v| v.info.id.clone());
+            self.volume = default_volume(&volumes);
         }
         let Some(volume) = self.volume.clone() else {
             self.index = None;
@@ -168,6 +208,41 @@ impl SpaceState {
         });
         self.pending = Some(rx);
     }
+}
+
+/// The volume to show first: the one holding the user's home folder, which
+/// is the disk people mean by "my disk" (on a Mac the data volume behind
+/// Macintosh HD, on Windows usually C:). Failing that, the one with the most
+/// in it.
+fn default_volume(volumes: &[glint_core::VolumeIndexState]) -> Option<VolumeId> {
+    directories::BaseDirs::new()
+        .and_then(|d| volume_containing(&d.home_dir().to_string_lossy(), volumes))
+        .or_else(|| volumes.iter().max_by_key(|v| v.record_count).map(|v| v.info.id.clone()))
+}
+
+/// The indexed volume `path` is on.
+fn volume_containing(path: &str, volumes: &[glint_core::VolumeIndexState]) -> Option<VolumeId> {
+    // Ask the OS: on a Mac, /Users is on the volume mounted at
+    // /System/Volumes/Data, which no prefix of the path reveals.
+    #[cfg(unix)]
+    {
+        let c = std::ffi::CString::new(path).ok()?;
+        let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid path and out pointer.
+        if unsafe { libc::statfs(c.as_ptr(), &mut sf) } == 0 {
+            // SAFETY: the kernel NUL-terminates the mount point.
+            let mount = unsafe { std::ffi::CStr::from_ptr(sf.f_mntonname.as_ptr()) }.to_string_lossy();
+            if let Some(v) = volumes.iter().find(|v| v.info.mount_point == mount) {
+                return Some(v.info.id.clone());
+            }
+        }
+    }
+    let lower = path.to_lowercase();
+    volumes
+        .iter()
+        .filter(|v| lower.starts_with(&v.info.mount_point.to_lowercase().trim_end_matches(['\\', '/'])))
+        .max_by_key(|v| v.info.mount_point.len())
+        .map(|v| v.info.id.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +409,10 @@ enum Action {
     Open(u32),
     Reveal(u32),
     Copy(u32),
+    /// Open or close a folder in the tree.
+    Toggle(u32),
+    /// Show the folders behind the tree's `…` line.
+    ShowElided,
 }
 
 fn reveal_in_explorer(path: &str) {
@@ -388,32 +467,18 @@ pub fn panel(ctx: &egui::Context, app: &mut GlintApp) {
             action = Some(Action::Up);
         }
 
-        let full = ui.available_rect_before_wrap();
-        let list_width = (full.width() * 0.36).clamp(260.0, 520.0);
-        let list_rect = Rect::from_min_size(full.min, Vec2::new(list_width, full.height()));
-        let map_rect = Rect::from_min_max(Pos2::new(list_rect.max.x + 6.0, full.min.y), full.max);
+        let list_width = panes(ui, &mut app.space, &idx, &mut action);
 
-        let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
-        list(&mut list_ui, &app.space, &idx, &mut action);
-
-        let mut map_ui = ui.new_child(egui::UiBuilder::new().max_rect(map_rect));
-        treemap(&mut map_ui, &mut app.space, &idx, &mut action);
-        ui.allocate_rect(full, Sense::hover());
-
+        let Some(action) = action else { return };
+        app.space.apply(&idx, &action, list_width);
         match action {
-            Some(Action::Enter(node)) if idx.is_dir(node) => app.space.set_cwd(Some(node)),
-            Some(Action::Enter(node)) | Some(Action::Open(node)) => {
+            Action::Enter(node) if !idx.is_dir(node) => {
                 let _ = open::that(idx.path(node));
             }
-            Some(Action::Up) => {
-                if let Some(cwd) = app.space.cwd {
-                    app.space.set_cwd(idx.parent(cwd));
-                    app.space.selected = Some(cwd);
-                }
+            Action::Open(node) => {
+                let _ = open::that(idx.path(node));
             }
-            Some(Action::Goto(dir)) => app.space.set_cwd(dir),
-            Some(Action::Select(node)) => {
-                app.space.selected = Some(node);
+            Action::Select(node) => {
                 app.status_message = format!(
                     "{}  -  {}{}",
                     idx.path(node),
@@ -425,13 +490,13 @@ pub fn panel(ctx: &egui::Context, app: &mut GlintApp) {
                     }
                 );
             }
-            Some(Action::Reveal(node)) => reveal_in_explorer(&idx.path(node)),
-            Some(Action::Copy(node)) => {
+            Action::Reveal(node) => reveal_in_explorer(&idx.path(node)),
+            Action::Copy(node) => {
                 let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(idx.path(node))).is_ok();
                 app.status_message =
                     if ok { "Path copied to clipboard".into() } else { "Failed to copy path".into() };
             }
-            None => {}
+            Action::Enter(_) | Action::Up | Action::Goto(_) | Action::Toggle(_) | Action::ShowElided => {}
         }
     });
 }
@@ -602,99 +667,177 @@ fn top_level_of(idx: &SpaceIndex, cwd: Option<u32>, node: u32) -> u32 {
     cur
 }
 
-fn list(ui: &mut egui::Ui, state: &SpaceState, idx: &SpaceIndex, action: &mut Option<Action>) {
-    let entries = idx.entries(state.cwd);
-    let total = idx.total_of(state.cwd).max(1);
-    let row_height = 22.0;
-    let selected_top = state.selected.map(|s| top_level_of(idx, state.cwd, s));
+/// The tree on the left and the treemap on the right; returns the tree's width.
+fn panes(ui: &mut egui::Ui, state: &mut SpaceState, idx: &SpaceIndex, action: &mut Option<Action>) -> f32 {
+    let full = ui.available_rect_before_wrap();
+    let list_width = (full.width() * 0.36).clamp(260.0, 520.0);
+    let list_rect = Rect::from_min_size(full.min, Vec2::new(list_width, full.height()));
+    let map_rect = Rect::from_min_max(Pos2::new(list_rect.max.x + 6.0, full.min.y), full.max);
 
-    egui::ScrollArea::vertical()
-        .id_salt("space_list")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, entries.len(), |ui, rows| {
-            for row in rows {
-                let node = entries[row];
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::click());
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let is_selected = selected_top == Some(node);
-                let painter = ui.painter_at(rect);
-                let bg = if is_selected {
-                    Color32::from_rgb(0, 90, 170)
-                } else if response.hovered() {
-                    ui.visuals().widgets.hovered.weak_bg_fill
-                } else if row % 2 == 0 {
-                    ui.visuals().faint_bg_color
-                } else {
-                    Color32::TRANSPARENT
-                };
-                painter.rect_filled(rect, 0.0, bg);
+    let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+    list(&mut list_ui, state, idx, action);
 
-                let size = idx.total(node);
-                let frac = size as f32 / total as f32;
-                let text = if is_selected { Color32::WHITE } else { ui.visuals().text_color() };
-                let weak = if is_selected { Color32::from_gray(220) } else { ui.visuals().weak_text_color() };
-                let font = egui::FontId::proportional(13.0);
-                let small = egui::FontId::proportional(12.0);
+    let mut map_ui = ui.new_child(egui::UiBuilder::new().max_rect(map_rect));
+    treemap(&mut map_ui, state, idx, action);
+    ui.allocate_rect(full, Sense::hover());
+    list_width
+}
 
-                // Right-aligned columns: share bar, percent, size.
-                let bar_w = 64.0;
-                let bar = Rect::from_min_size(
-                    Pos2::new(rect.max.x - bar_w - 6.0, rect.center().y - 5.0),
-                    Vec2::new(bar_w, 10.0),
-                );
-                painter.rect_filled(bar, 2.0, Color32::from_gray(if ui.visuals().dark_mode { 55 } else { 215 }));
-                let fill = Rect::from_min_size(bar.min, Vec2::new(bar_w * frac.clamp(0.0, 1.0), 10.0));
-                let fill_color = if idx.is_dir(node) {
-                    Color32::from_rgb(230, 170, 60)
-                } else {
-                    extension_color(&idx.extension(node))
-                };
-                painter.rect_filled(fill, 2.0, fill_color);
-                painter.text(
-                    Pos2::new(bar.min.x - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{:.1}%", frac * 100.0),
-                    small.clone(),
-                    weak,
-                );
-                painter.text(
-                    Pos2::new(bar.min.x - 56.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format_size(size),
-                    small.clone(),
-                    text,
-                );
+/// Tree geometry: indent per level, and what a line needs besides indent.
+const INDENT: f32 = 14.0;
+const ROW_HEIGHT: f32 = 22.0;
+/// Disclosure arrow and icon, before the name.
+const NAME_OFFSET: f32 = 40.0;
+/// Size, percentage and share bar, right-aligned.
+const COLUMNS_WIDTH: f32 = 200.0;
+const MIN_NAME_WIDTH: f32 = 100.0;
 
-                let name_max = (bar.min.x - 56.0 - 70.0 - (rect.min.x + 28.0)).max(20.0);
-                let icon = if idx.is_dir(node) { "📁" } else { "📄" };
-                painter.text(Pos2::new(rect.min.x + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, icon, font.clone(), text);
-                painter.text(
-                    Pos2::new(rect.min.x + 28.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    truncate_to_width(&painter, &idx.name(node), &font, name_max),
-                    font,
-                    text,
-                );
+/// How many levels the tree can indent in a panel this wide and still leave
+/// room for names.
+fn max_tree_depth(width: f32) -> usize {
+    ((width - NAME_OFFSET - COLUMNS_WIDTH - MIN_NAME_WIDTH) / INDENT).max(1.0) as usize
+}
 
-                if response.double_clicked() {
-                    *action = Some(Action::Enter(node));
-                } else if response.clicked() {
-                    *action = Some(Action::Select(node));
-                }
-                let response = response.on_hover_ui_at_pointer(|ui| {
-                    ui.label(idx.path(node));
-                    if idx.is_dir(node) {
-                        ui.label(format!("{} in {} files", format_size(size), format_number(idx.files(node) as usize)));
-                    } else {
-                        ui.label(format_size(size));
-                    }
-                });
-                context_menu(&response, idx, node, action);
+/// A folder's open/closed triangle, centred on `at`.
+fn disclosure(painter: &egui::Painter, at: Pos2, open: bool, color: Color32) {
+    let r = 3.5;
+    let points = if open {
+        vec![at + Vec2::new(-r, -r * 0.6), at + Vec2::new(r, -r * 0.6), at + Vec2::new(0.0, r * 0.7)]
+    } else {
+        vec![at + Vec2::new(-r * 0.6, -r), at + Vec2::new(r * 0.7, 0.0), at + Vec2::new(-r * 0.6, r)]
+    };
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+/// Size, share of the parent folder and a bar, right-aligned in `rect`;
+/// returns where the name must end.
+fn size_columns(ui: &egui::Ui, painter: &egui::Painter, rect: Rect, size: u64, of: u64, color: Color32, text: Color32, weak: Color32) -> f32 {
+    let small = egui::FontId::proportional(12.0);
+    let frac = size as f32 / of.max(1) as f32;
+    let bar_w = 64.0;
+    let bar = Rect::from_min_size(Pos2::new(rect.max.x - bar_w - 6.0, rect.center().y - 5.0), Vec2::new(bar_w, 10.0));
+    painter.rect_filled(bar, 2.0, Color32::from_gray(if ui.visuals().dark_mode { 55 } else { 215 }));
+    painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar_w * frac.clamp(0.0, 1.0), 10.0)), 2.0, color);
+    painter.text(Pos2::new(bar.min.x - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("{:.1}%", frac * 100.0), small.clone(), weak);
+    painter.text(Pos2::new(bar.min.x - 56.0, rect.center().y), egui::Align2::RIGHT_CENTER, format_size(size), small, text);
+    bar.min.x - 56.0 - 70.0
+}
+
+fn list(ui: &mut egui::Ui, state: &mut SpaceState, idx: &SpaceIndex, action: &mut Option<Action>) {
+    state.tree.layout(idx, state.cwd);
+    let rows = state.tree.rows();
+    let parent_total = |node: u32| idx.parent(node).map_or(idx.total_of(None), |p| idx.total(p));
+
+    let mut scroll = egui::ScrollArea::vertical().id_salt("space_list").auto_shrink([false, false]);
+    if let Some(target) = state.scroll_to.take() {
+        let position = rows.iter().position(|r| matches!(*r, Row::Entry { node, .. } if node == target));
+        // Rows at the edges may be cut off, so they count as off screen.
+        let on_screen = state.list_visible.start + 1..state.list_visible.end.saturating_sub(1);
+        if let Some(i) = position.filter(|i| !on_screen.contains(i)) {
+            let view = ui.available_height();
+            let y = i as f32 * (ROW_HEIGHT + ui.spacing().item_spacing.y);
+            scroll = scroll.vertical_scroll_offset((y - view / 2.0).max(0.0));
+        }
+    }
+
+    let mut visible = 0..0;
+    scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+        visible = range.clone();
+        for i in range {
+            let row = rows[i];
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
+            if !ui.is_rect_visible(rect) {
+                continue;
             }
-        });
+            let (node, depth) = match row {
+                Row::Entry { node, depth } => (node, depth),
+                Row::Elided { first, depth, .. } => (first, depth),
+            };
+            let is_selected = matches!(row, Row::Entry { .. }) && state.selected == Some(node);
+            let painter = ui.painter_at(rect);
+            let bg = if is_selected {
+                Color32::from_rgb(0, 90, 170)
+            } else if response.hovered() {
+                ui.visuals().widgets.hovered.weak_bg_fill
+            } else if i % 2 == 0 {
+                ui.visuals().faint_bg_color
+            } else {
+                Color32::TRANSPARENT
+            };
+            painter.rect_filled(rect, 0.0, bg);
+            let text = if is_selected { Color32::WHITE } else { ui.visuals().text_color() };
+            let weak = if is_selected { Color32::from_gray(220) } else { ui.visuals().weak_text_color() };
+            let font = egui::FontId::proportional(13.0);
+            let x = rect.min.x + 4.0 + depth as f32 * INDENT;
+            let y = rect.center().y;
+            let size = idx.total(node);
+            let bar_color = if idx.is_dir(node) { Color32::from_rgb(230, 170, 60) } else { extension_color(&idx.extension(node)) };
+            let name_end = size_columns(ui, &painter, rect, size, parent_total(node), bar_color, text, weak);
+            let name_max = (name_end - (x + NAME_OFFSET)).max(20.0);
+
+            match row {
+                Row::Elided { first, last, .. } => {
+                    // The hidden folders, top-down.
+                    let mut hidden = vec![last];
+                    while let Some(p) = idx.parent(*hidden.last().unwrap()).filter(|_| hidden.last() != Some(&first)) {
+                        hidden.push(p);
+                    }
+                    hidden.reverse();
+                    disclosure(&painter, Pos2::new(x + 5.0, y), false, weak);
+                    let label = format!("…  {} folders", hidden.len());
+                    painter.text(Pos2::new(x + 16.0, y), egui::Align2::LEFT_CENTER, label, font, weak);
+                    if response.clicked() {
+                        *action = Some(Action::ShowElided);
+                    }
+                    let sep = std::path::MAIN_SEPARATOR.to_string();
+                    let names: Vec<String> = hidden.iter().map(|&n| idx.name(n).into_owned()).collect();
+                    response.on_hover_text_at_pointer(format!("{}\n\nClick to show these folders", names.join(&sep)));
+                }
+                Row::Entry { .. } => {
+                    let is_dir = idx.is_dir(node);
+                    if is_dir && !idx.children(node).is_empty() {
+                        disclosure(&painter, Pos2::new(x + 5.0, y), state.tree.is_expanded(node), weak);
+                    }
+                    let icon = if is_dir { "📁" } else { "📄" };
+                    painter.text(Pos2::new(x + 16.0, y), egui::Align2::LEFT_CENTER, icon, font.clone(), text);
+                    painter.text(
+                        Pos2::new(x + NAME_OFFSET, y),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_to_width(&painter, &idx.name(node), &font, name_max),
+                        font,
+                        text,
+                    );
+
+                    let on_arrow = response.interact_pointer_pos().is_some_and(|p| p.x < x + 14.0);
+                    if response.double_clicked() {
+                        *action = Some(Action::Enter(node));
+                    } else if response.clicked() && on_arrow && is_dir {
+                        *action = Some(Action::Toggle(node));
+                    } else if response.clicked() {
+                        *action = Some(Action::Select(node));
+                    }
+                    let response = response.on_hover_ui_at_pointer(|ui| {
+                        ui.label(idx.path(node));
+                        if is_dir {
+                            ui.label(format!("{} in {} files", format_size(size), format_number(idx.files(node) as usize)));
+                            ui.label(RichText::new("Double-click to zoom in").weak().small());
+                        } else {
+                            ui.label(format_size(size));
+                        }
+                    });
+                    context_menu(&response, idx, node, action);
+                }
+            }
+        }
+    });
+    state.list_visible = visible;
+}
+
+/// A border just inside `rect`. egui strokes the outside of a rect, which
+/// the map clips away along its own edges.
+fn outline(painter: &egui::Painter, rect: Rect, width: f32, color: Color32) {
+    let inset = Vec2::new((rect.width() / 2.0).min(width), (rect.height() / 2.0).min(width));
+    painter.rect_stroke(rect.shrink2(inset), 0.0, Stroke::new(width, color));
 }
 
 fn treemap(ui: &mut egui::Ui, state: &mut SpaceState, idx: &SpaceIndex, action: &mut Option<Action>) {
@@ -780,11 +923,15 @@ fn treemap(ui: &mut egui::Ui, state: &mut SpaceState, idx: &SpaceIndex, action: 
         }
     }
 
-    // Selection outline (whichever tile represents the selected entry).
-    if let Some(sel) = state.selected {
-        if let Some(t) = state.tiles.iter().find(|t| t.node == sel) {
-            painter.rect_stroke(t.rect.shrink(1.0), 0.0, Stroke::new(2.0, Color32::from_rgb(255, 220, 60)));
+    // Selection outline: the selected entry's tile or, if it is too small to
+    // have one, that of the nearest folder around it.
+    let mut sel = state.selected;
+    while let Some(n) = sel {
+        if let Some(t) = state.tiles.iter().find(|t| t.node == n) {
+            outline(&painter, t.rect, 2.0, Color32::from_rgb(255, 220, 60));
+            break;
         }
+        sel = idx.parent(n).filter(|&p| Some(p) != state.cwd);
     }
 
     // Hover: the innermost tile under the pointer.
@@ -809,7 +956,7 @@ fn treemap(ui: &mut egui::Ui, state: &mut SpaceState, idx: &SpaceIndex, action: 
         state.menu_open = open;
         if open {
             if let Some(t) = state.tiles.iter().find(|t| t.node == node) {
-                painter.rect_stroke(t.rect, 0.0, Stroke::new(1.5, Color32::WHITE));
+                outline(&painter, t.rect, 1.5, Color32::WHITE);
             }
             return; // no hover highlight or tooltip underneath an open menu
         }
@@ -820,11 +967,18 @@ fn treemap(ui: &mut egui::Ui, state: &mut SpaceState, idx: &SpaceIndex, action: 
 
     let Some(tile) = hovered else { return };
 
-    let top = if tile.node == NO_NODE { None } else { Some(top_level_of(idx, state.cwd, tile.node)) };
+    // A "many small files" tile has no node of its own; its folder is the
+    // innermost tile around it that does.
+    let top = state
+        .tiles
+        .iter()
+        .rev()
+        .find(|t| t.node != NO_NODE && t.rect.contains(tile.rect.center()))
+        .map(|t| top_level_of(idx, state.cwd, t.node));
     if let Some(frame) = top.and_then(|n| state.tiles.iter().find(|t| t.node == n)) {
-        painter.rect_stroke(frame.rect, 0.0, Stroke::new(1.5, Color32::from_white_alpha(170)));
+        outline(&painter, frame.rect, 1.5, Color32::from_white_alpha(170));
     }
-    painter.rect_stroke(tile.rect, 0.0, Stroke::new(1.5, Color32::WHITE));
+    outline(&painter, tile.rect, 1.5, Color32::WHITE);
 
     if tile.node == NO_NODE {
         response.on_hover_text_at_pointer("Many small files and folders (zoom in to see them)");
@@ -1049,5 +1203,111 @@ mod interaction_tests {
         assert!(h.frame(vec![]).0);
         h.click(Pos2::new(700.0, 500.0), egui::PointerButton::Primary);
         assert!(!h.frame(vec![]).0, "menu should close when clicking elsewhere");
+    }
+
+    /// `/d1/.../d12/deep.bin` (most of the space) plus a small file per level.
+    fn deep_index() -> Arc<SpaceIndex> {
+        let engine = FlatEngine::new();
+        let vol = VolumeId::new("V");
+        let mut records = Vec::new();
+        let mut sizes = SizeTable::with_len(400);
+        let mut parent = 2;
+        for level in 1..=12u64 {
+            let (dir, file) = (10 + level, 100 + level);
+            records.push(FileRecord::new(FileId::new(dir), Some(FileId::new(parent)), vol.clone(), format!("d{level}"), String::new(), true));
+            records.push(FileRecord::new(FileId::new(file), Some(FileId::new(parent)), vol.clone(), format!("f{level}.txt"), String::new(), false));
+            sizes.size[file as usize] = 10 << 20;
+            sizes.allocated[file as usize] = 10 << 20;
+            parent = dir;
+        }
+        records.push(FileRecord::new(FileId::new(300), Some(FileId::new(parent)), vol.clone(), "deep.bin".into(), String::new(), false));
+        sizes.size[300] = 4 << 30;
+        sizes.allocated[300] = 4 << 30;
+        engine.add_volume_records(&VolumeInfo::new(vol.clone(), "/", "APFS"), records);
+        engine.apply_sizes(&vol, &sizes);
+        engine.space_index(&vol, SizeMetric::Allocated).unwrap()
+    }
+
+    /// Drive the whole view (tree and treemap) one frame at a time.
+    fn view_frame(ctx: &egui::Context, state: &mut SpaceState, idx: &SpaceIndex, time: f64, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 300.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                let width = panes(ui, state, idx, &mut action);
+                if let Some(action) = action {
+                    state.apply(idx, &action, width);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn clicking_the_treemap_reveals_the_entry_in_the_tree() {
+        let idx = deep_index();
+        let deep = (0..idx.len()).find(|&n| idx.name(n) == "deep.bin").unwrap();
+        let ctx = egui::Context::default();
+        let mut state = SpaceState::default();
+        let mut time = 0.0;
+        let mut frame = |state: &mut SpaceState, events| {
+            time += 1.0 / 60.0;
+            view_frame(&ctx, state, &idx, time, events);
+        };
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        assert_eq!(state.tree.rows().len(), 2, "only the top level to begin with");
+
+        // Click the middle of the deep file's tile.
+        let at = state.tiles.iter().find(|t| t.node == deep).expect("deep.bin has a tile").rect.center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut state, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut state, vec![press(true)]);
+        frame(&mut state, vec![press(false)]);
+        frame(&mut state, vec![]);
+        assert_eq!(state.selected, Some(deep));
+
+        // The file has its own line, its folders above it with the middle of
+        // the chain behind one `…` line, and it is within the panel's depth.
+        let rows = state.tree.rows();
+        let line = rows.iter().position(|r| matches!(*r, Row::Entry { node, .. } if node == deep)).expect("revealed");
+        let Row::Entry { depth, .. } = rows[line] else { unreachable!() };
+        let list_width = (1200.0f32 * 0.36).clamp(260.0, 520.0);
+        assert!((depth as usize) <= max_tree_depth(list_width).max(3), "depth {depth}");
+        assert!(rows.iter().any(|r| matches!(r, Row::Elided { .. })), "{rows:?}");
+
+        // And it was scrolled into view.
+        assert!(state.list_visible.contains(&line), "line {line} not in {:?}", state.list_visible);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn paths_open_on_the_volume_that_holds_them() {
+        let engine = FlatEngine::new();
+        for mount in ["/", "/System/Volumes/Data"] {
+            engine.add_volume_records(&VolumeInfo::new(VolumeId::new(mount), mount, "APFS"), Vec::new());
+        }
+        let volumes = engine.volume_states();
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(volume_containing(&home, &volumes), Some(VolumeId::new("/System/Volumes/Data")));
+        assert_eq!(volume_containing("/System/Library", &volumes), Some(VolumeId::new("/")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opens_on_the_home_volume_even_when_another_has_more_files() {
+        let state = |mount: &str, record_count| glint_core::VolumeIndexState {
+            info: VolumeInfo::new(VolumeId::new(mount), mount, "APFS"),
+            journal_state: None,
+            record_count,
+            needs_rescan: false,
+        };
+        let volumes = [state("/", 2_000_000), state("/System/Volumes/Data", 1_000), state("/Volumes/Backup", 5_000_000)];
+        assert_eq!(default_volume(&volumes), Some(VolumeId::new("/System/Volumes/Data")));
+        assert_eq!(default_volume(&volumes[2..]), Some(VolumeId::new("/Volumes/Backup")));
     }
 }

@@ -618,7 +618,7 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
             ui.label("Select volumes to index:");
             ui.add_space(5.0);
 
-            // List available NTFS volumes
+            // List available volumes
             egui::ScrollArea::vertical()
                 .max_height(150.0)
                 .show(ui, |ui| {
@@ -627,7 +627,7 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
                             ui.checkbox(&mut volume.selected, "");
                             ui.label(format!(
                                 "{} ({}) - {}",
-                                volume.letter,
+                                volume.mount,
                                 volume.label,
                                 format_size(volume.size)
                             ));
@@ -639,11 +639,13 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
             ui.separator();
             ui.add_space(10.0);
 
-            // Service option
+            // Service option (the service exists on Windows only)
+            #[cfg(windows)]
             ui.checkbox(
                 &mut app.enable_service_on_index,
                 "Enable background service for real-time updates",
             );
+            #[cfg(windows)]
             ui.label(
                 egui::RichText::new(
                     "Recommended. The service indexes in seconds (it can read the MFT), keeps the index current, and needs administrator approval once.",
@@ -699,11 +701,11 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
                 let build_btn = ui.add_enabled(!app.indexing, egui::Button::new("Build Index"));
                 if build_btn.clicked() {
                     // Collect selected volumes
-                    let selected: Vec<char> = app
+                    let selected: Vec<String> = app
                         .available_volumes
                         .iter()
                         .filter(|v| v.selected)
-                        .map(|v| v.letter)
+                        .map(|v| v.mount.clone())
                         .collect();
 
                     if !selected.is_empty() {

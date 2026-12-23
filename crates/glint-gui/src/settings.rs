@@ -6,8 +6,8 @@ use std::path::PathBuf;
 /// Application settings
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
-    /// Volumes to index
-    pub indexed_volumes: Vec<char>,
+    /// Volumes to index, by mount point (`C:`, `/System/Volumes/Data`)
+    pub indexed_volumes: Vec<String>,
     /// Maximum search results to display
     pub max_results: usize,
     /// Enable real-time monitoring service

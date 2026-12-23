@@ -1,6 +1,6 @@
 //! Application state management.
 
-use glint_backend_ntfs::NtfsBackend;
+use crate::platform::Backend;
 use glint_core::ipc::{RemoteEngine, ServiceInfo};
 use glint_core::{
     Config, FileSystemBackend, FlatEngine, SearchEngine, SearchQuery, SearchResult, VolumeId,
@@ -29,7 +29,7 @@ pub struct App {
     pub index: Arc<FlatEngine>,
 
     /// Filesystem backend
-    pub backend: Arc<NtfsBackend>,
+    pub backend: Arc<Backend>,
 }
 
 impl App {
@@ -38,7 +38,7 @@ impl App {
     /// With `local` set, the service is ignored even if it is running.
     pub fn new(config: Config, local: bool) -> anyhow::Result<Self> {
         let data_dir = config.index_dir()?;
-        let backend = Arc::new(NtfsBackend::new());
+        let backend = Arc::new(Backend::new());
 
         if !local {
             if let Some(remote) = RemoteEngine::connect().map(Arc::new) {
@@ -139,7 +139,7 @@ impl App {
 /// Scan one volume into `index`: names, then sizes. Returns the volume (with
 /// the journal position to resume watching from) and a one-line report.
 pub fn scan_volume(
-    backend: &NtfsBackend,
+    backend: &Backend,
     index: &FlatEngine,
     mut volume: VolumeInfo,
 ) -> anyhow::Result<(VolumeInfo, String)> {
@@ -168,7 +168,8 @@ pub fn scan_volume(
         start.elapsed().as_secs_f64()
     );
 
-    // File sizes come straight from the MFT (needs Administrator).
+    // Backends that cannot list sizes with the scan read them separately
+    // (NTFS: from the MFT, which needs Administrator).
     if !had_sizes {
         let start = Instant::now();
         match backend.scan_sizes(&volume, None) {
@@ -189,6 +190,6 @@ pub fn scan_volume(
     Ok((volume, report))
 }
 
-fn index_volume(backend: &NtfsBackend, index: &FlatEngine, volume: VolumeInfo) -> anyhow::Result<String> {
+fn index_volume(backend: &Backend, index: &FlatEngine, volume: VolumeInfo) -> anyhow::Result<String> {
     scan_volume(backend, index, volume).map(|(_, report)| report)
 }

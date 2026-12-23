@@ -57,14 +57,16 @@ pub fn run(config: Config, local: bool, force: bool, volumes: Vec<String>) -> an
     println!("Building file index...");
     println!();
 
-    // Check for admin privileges
-    if glint_backend_ntfs::NtfsBackend::has_elevated_privileges() {
-        println!("✓ Running with elevated privileges (MFT access available)");
-    } else {
-        println!("⚠ Not running as administrator - using fallback scan method");
-        println!("  For faster indexing, run as Administrator");
+    #[cfg(windows)]
+    {
+        if crate::platform::Backend::has_elevated_privileges() {
+            println!("✓ Running with elevated privileges (MFT access available)");
+        } else {
+            println!("⚠ Not running as administrator - using fallback scan method");
+            println!("  For faster indexing, run as Administrator");
+        }
+        println!();
     }
-    println!();
 
     let start = Instant::now();
 

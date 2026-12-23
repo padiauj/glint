@@ -2,11 +2,12 @@
 //!
 //! On start, every volume is brought up to date: scanned if it has never been
 //! indexed (or its journal was reset), otherwise caught up by replaying the
-//! USN change journal from where the saved index left off. After that the
-//! journal is followed live and each change is applied to the in-memory index.
+//! change journal (USN on NTFS, FSEvents on macOS) from where the saved index
+//! left off. After that the journal is followed live and each change is
+//! applied to the in-memory index.
 
 use crate::app::scan_volume;
-use glint_backend_ntfs::{NtfsBackend, SizeProbe};
+use crate::platform::{Backend, SizeProbe};
 use glint_core::backend::{ChangeHandler, ChangeHandlerMessage, ChangeKind, ChannelChangeHandler, WatchHandle};
 use glint_core::ipc::ServiceHost;
 use glint_core::{ChangeEvent, Config, FileSystemBackend, FlatEngine, SearchEngine, VolumeId, VolumeInfo};
@@ -46,7 +47,7 @@ impl ServiceHost for Host {
 
 struct Daemon {
     index: Arc<FlatEngine>,
-    backend: Arc<NtfsBackend>,
+    backend: Arc<Backend>,
     handler: Arc<dyn ChangeHandler>,
     host: Arc<Host>,
     watchers: HashMap<VolumeId, WatchHandle>,
@@ -72,7 +73,10 @@ impl Daemon {
                 volume.journal_state = state.journal_state;
                 self.watch(volume);
             }
-            Some(state) if !state.needs_rescan && !NtfsBackend::has_elevated_privileges() => {
+            Some(state) if !state.needs_rescan && !volume.supports_change_journal => {
+                info!(volume = %volume.mount_point, entries = state.record_count, "Read-only; not watching for changes");
+            }
+            Some(state) if !state.needs_rescan && !Backend::has_elevated_privileges() => {
                 warn!(
                     volume = %volume.mount_point,
                     "Index has no journal position and there is no access to the journal; \
@@ -106,6 +110,10 @@ impl Daemon {
 
     fn watch(&mut self, volume: VolumeInfo) {
         let id = volume.id.clone();
+        if !volume.supports_change_journal {
+            info!(volume = %volume.mount_point, "Read-only; not watching for changes");
+            return;
+        }
         if volume.journal_state.is_none() {
             warn!(volume = %volume.mount_point, "No change journal access; index will not be kept current");
             return;
@@ -145,7 +153,7 @@ impl Daemon {
 /// Run until `stop` is set.
 pub fn run(
     index: Arc<FlatEngine>,
-    backend: Arc<NtfsBackend>,
+    backend: Arc<Backend>,
     config: &Config,
     host: Option<Arc<Host>>,
     stop: Arc<AtomicBool>,
@@ -205,7 +213,14 @@ pub fn run(
             Ok(ChangeHandlerMessage::Error { volume_id, error }) => {
                 error!(volume = %volume_id, error = %error, "Watch error");
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                // A quiet moment: drop what was inside directories deleted in
+                // the last burst of changes.
+                let pruned = daemon.index.prune_orphans();
+                if pruned > 0 {
+                    info!(entries = pruned, "Removed the contents of deleted directories");
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
 

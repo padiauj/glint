@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 /// Information about a volume (for UI selection)
 #[derive(Clone)]
 pub struct VolumeInfo {
-    pub letter: char,
+    /// Mount point: `C:` on Windows, `/System/Volumes/Data` on macOS.
+    pub mount: String,
     pub label: String,
     pub size: u64,
     pub selected: bool,
@@ -113,7 +114,7 @@ impl GlintApp {
         let config = Config::load().unwrap_or_default();
         let settings = Settings::load().unwrap_or_default();
 
-        let available_volumes = detect_ntfs_volumes(&settings.indexed_volumes);
+        let available_volumes = detect_volumes(&settings.indexed_volumes);
 
         let data_dir = config.index_dir().unwrap_or_else(|_| {
             directories::ProjectDirs::from("org", "glint", "glint")
@@ -171,7 +172,7 @@ impl GlintApp {
             status_message,
             service_status,
             // `--build-index local` indexes in this process instead of via the service.
-            enable_service_on_index: !args.windows(2).any(|w| w[0] == "--build-index" && w[1] == "local"),
+            enable_service_on_index: cfg!(windows) && !args.windows(2).any(|w| w[0] == "--build-index" && w[1] == "local"),
             engine,
             index,
             remote,
@@ -479,11 +480,11 @@ impl eframe::App for GlintApp {
 impl GlintApp {
     /// Start building index asynchronously for selected volumes
     pub fn start_index_build(&mut self, ctx: &egui::Context) {
-        let volumes: Vec<char> = self
+        let volumes: Vec<String> = self
             .available_volumes
             .iter()
             .filter(|v| v.selected)
-            .map(|v| v.letter)
+            .map(|v| v.mount.clone())
             .collect();
         if volumes.is_empty() {
             self.status_message = "Please select at least one volume".to_string();
@@ -553,11 +554,14 @@ impl GlintApp {
         // Share engine with worker
         let index = Arc::clone(&self.index);
         let ctx = ctx.clone();
-        let selected_letters = volumes.clone();
+        let selected = volumes.clone();
         std::thread::spawn(move || {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
-                use glint_backend_ntfs::NtfsBackend;
+                #[cfg(windows)]
+                use glint_backend_ntfs::NtfsBackend as Backend;
+                #[cfg(target_os = "macos")]
+                use glint_backend_macos::MacBackend as Backend;
                 use glint_core::backend::{FileSystemBackend, ScanProgress};
 
                 struct ChanProgress {
@@ -583,7 +587,7 @@ impl GlintApp {
                     }
                 }
 
-                let backend = NtfsBackend::new();
+                let backend = Backend::new();
                 let mut total_records = 0usize;
                 let mut note: Option<String> = None;
 
@@ -596,24 +600,13 @@ impl GlintApp {
                 };
 
                 for volume in all_volumes {
-                    let mount_letter = volume
-                        .mount_point
-                        .chars()
-                        .next()
-                        .map(|c| c.to_ascii_uppercase());
-                    if mount_letter.is_none() {
-                        continue;
-                    }
-                    let letter = mount_letter.unwrap();
-                    if !selected_letters.contains(&letter) {
-                        tracing::debug!(volume=%volume.mount_point, selected=?selected_letters, "Skipping volume (not selected)");
+                    if !selected.iter().any(|s| same_volume(s, &volume.mount_point)) {
+                        tracing::debug!(volume=%volume.mount_point, selected=?selected, "Skipping volume (not selected)");
                         continue;
                     }
 
-                    // NOTE: Historically, volume selection is by drive letter.
-                    // `Config::should_index_volume` may use a different identifier and can
-                    // inadvertently skip selected drives. The GUI already enforces selection,
-                    // so we don't additionally gate here.
+                    // The GUI enforces the selection; `Config::should_index_volume`
+                    // is deliberately not consulted as well.
                     tracing::info!(volume=%volume.mount_point, volume_id=%volume.id, "Starting scan for selected volume");
 
                     // Note the journal position before scanning so the watcher
@@ -649,7 +642,8 @@ impl GlintApp {
                     phase(IndexPhase::Building).on_progress(0, 0);
                     index.add_volume_records(&volume, records);
 
-                    // File sizes come straight from the MFT (needs Administrator).
+                    // Backends that cannot list sizes with the scan read them
+                    // separately (NTFS: from the MFT, which needs Administrator).
                     if !had_sizes {
                         match backend.scan_sizes(&volume, Some(phase(IndexPhase::Sizes))) {
                             Ok(table) => {
@@ -683,10 +677,11 @@ impl GlintApp {
                 let _ = tx.send(IndexWorkerMsg::Done { total_records, note });
                 ctx.request_repaint();
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
+                let _ = (selected, index, ctx);
                 let _ = tx.send(IndexWorkerMsg::Error(
-                    "NTFS indexing only available on Windows".to_string(),
+                    "Indexing is available on Windows and macOS only".to_string(),
                 ));
             }
         });
@@ -746,8 +741,14 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Whether two names refer to the same volume: `C`, `C:` and `C:\` all do.
+fn same_volume(a: &str, b: &str) -> bool {
+    let norm = |v: &str| if v == "/" { v.to_string() } else { v.trim_end_matches([':', '\\', '/']).to_lowercase() };
+    norm(a) == norm(b)
+}
+
 #[cfg(windows)]
-fn detect_ntfs_volumes(previously_selected: &[char]) -> Vec<VolumeInfo> {
+fn detect_volumes(previously_selected: &[String]) -> Vec<VolumeInfo> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::{
@@ -815,11 +816,12 @@ fn detect_ntfs_volumes(previously_selected: &[char]) -> Vec<VolumeInfo> {
                 label
             };
 
+            let mount = format!("{}:", letter);
             volumes.push(VolumeInfo {
-                letter,
+                selected: previously_selected.is_empty() || previously_selected.iter().any(|s| same_volume(s, &mount)),
+                mount,
                 label,
                 size: total_bytes,
-                selected: previously_selected.is_empty() || previously_selected.contains(&letter),
             });
         }
     }
@@ -827,7 +829,25 @@ fn detect_ntfs_volumes(previously_selected: &[char]) -> Vec<VolumeInfo> {
     volumes
 }
 
-#[cfg(not(windows))]
-fn detect_ntfs_volumes(_previously_selected: &[char]) -> Vec<VolumeInfo> {
+#[cfg(target_os = "macos")]
+fn detect_volumes(previously_selected: &[String]) -> Vec<VolumeInfo> {
+    use glint_core::FileSystemBackend;
+    let volumes = glint_backend_macos::MacBackend::new().list_volumes().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "Cannot list volumes");
+        Vec::new()
+    });
+    volumes
+        .into_iter()
+        .map(|v| VolumeInfo {
+            selected: previously_selected.is_empty() || previously_selected.iter().any(|s| same_volume(s, &v.mount_point)),
+            label: v.label.unwrap_or_default(),
+            size: v.total_bytes.unwrap_or(0),
+            mount: v.mount_point,
+        })
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn detect_volumes(_previously_selected: &[String]) -> Vec<VolumeInfo> {
     Vec::new()
 }

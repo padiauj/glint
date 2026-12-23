@@ -30,16 +30,26 @@ pub fn run(config: Config, local: bool, path: Option<String>, top: usize, logica
         return Ok(());
     }
 
+    let matches: Vec<_> = volumes
+        .iter()
+        .filter_map(|vol| {
+            let space = index.space_index(&vol.info.id, metric)?;
+            let dir = match &path {
+                Some(p) => space.find_dir(p)?,
+                None => None,
+            };
+            Some((vol, space, dir))
+        })
+        .collect();
+    // A mount point names the volume mounted there, not the (empty) folder
+    // it is mounted on.
+    let at_mount = path.is_some() && matches.iter().any(|(_, _, dir)| dir.is_none());
+
     let mut shown = false;
-    for vol in &volumes {
-        let Some(space) = index.space_index(&vol.info.id, metric) else { continue };
-        let dir = match &path {
-            Some(p) => match space.find_dir(p) {
-                Some(d) => d,
-                None => continue,
-            },
-            None => None,
-        };
+    for (vol, space, dir) in matches {
+        if at_mount && dir.is_some() {
+            continue;
+        }
         shown = true;
 
         if !space.has_sizes() {
@@ -96,8 +106,8 @@ fn report(space: &SpaceIndex, dir: Option<u32>, top: usize, logical: bool) {
         let bar = "#".repeat((pct / 5.0).round() as usize);
         if space.is_dir(e) {
             println!(
-                "{:>10} {:>5.1}% {:<20} {}\\  ({} files)",
-                human(size), pct, bar, space.name(e), space.files(e)
+                "{:>10} {:>5.1}% {:<20} {}{}  ({} files)",
+                human(size), pct, bar, space.name(e), std::path::MAIN_SEPARATOR, space.files(e)
             );
         } else {
             println!("{:>10} {:>5.1}% {:<20} {}", human(size), pct, bar, space.name(e));
