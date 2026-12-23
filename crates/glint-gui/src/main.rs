@@ -17,6 +17,7 @@ mod installer;
 mod search;
 mod service;
 mod settings;
+mod space;
 mod ui;
 
 use app::GlintApp;
@@ -38,7 +39,7 @@ fn main() -> eframe::Result<()> {
 
     // Handle command-line arguments
     let args: Vec<String> = env::args().collect();
-    
+
     if args.len() > 1 {
         match args[1].as_str() {
             "--uninstall" => {
@@ -54,9 +55,6 @@ fn main() -> eframe::Result<()> {
                 if let Err(e) = service::install_service() {
                     eprintln!("Service install failed: {}", e);
                     std::process::exit(1);
-                }
-                if let Err(e) = service::start_service() {
-                    eprintln!("Service start failed: {}", e);
                 }
                 std::process::exit(0);
             }
@@ -82,12 +80,16 @@ fn main() -> eframe::Result<()> {
                 }
                 std::process::exit(0);
             }
+            // Handled by the app once the window is up.
+            "--disk-usage" | "--build-index" => {}
             "--help" | "-h" => {
                 println!("Glint - Fast File Search");
                 println!();
                 println!("Usage: glint-gui [OPTIONS]");
                 println!();
                 println!("Options:");
+                println!("  --disk-usage [PATH]  Open the disk usage view (optionally at PATH)");
+                println!("  --build-index [local] Start (re)building the index right away");
                 println!("  --uninstall          Uninstall Glint");
                 println!("  --service-install    Install background service (requires admin)");
                 println!("  --service-uninstall  Uninstall background service (requires admin)");
@@ -103,9 +105,10 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    // Perform silent installation/update on Windows
+    // Perform silent installation/update on Windows.
+    // Set GLINT_NO_INSTALL to run a build in place (e.g. during development).
     #[cfg(windows)]
-    {
+    if env::var_os("GLINT_NO_INSTALL").is_none() {
         match installer::install_or_update() {
             Ok(true) => {
                 tracing::info!("Installation/update completed");

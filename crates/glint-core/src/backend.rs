@@ -21,7 +21,7 @@ use std::sync::Arc;
 ///
 /// This is returned by `FileSystemBackend::list_volumes()` and used to
 /// identify which volumes to scan and monitor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VolumeInfo {
     /// Unique identifier for this volume
     pub id: VolumeId,
@@ -257,6 +257,10 @@ pub trait ChangeHandler: Send + Sync {
 
     /// Called when an error occurs during monitoring
     fn on_error(&self, volume_id: VolumeId, error: String);
+
+    /// Called after a batch of journal records has been delivered: everything
+    /// before `next_usn` has been reported, so monitoring can later resume there.
+    fn on_position(&self, _volume_id: VolumeId, _next_usn: i64) {}
 }
 
 /// A channel-based change handler implementation
@@ -272,6 +276,8 @@ pub enum ChangeHandlerMessage {
     JournalReset { volume_id: VolumeId, reason: String },
     /// An error occurred
     Error { volume_id: VolumeId, error: String },
+    /// All changes before `next_usn` have been delivered
+    Position { volume_id: VolumeId, next_usn: i64 },
 }
 
 impl ChannelChangeHandler {
@@ -303,6 +309,12 @@ impl ChangeHandler for ChannelChangeHandler {
         let _ = self
             .sender
             .send(ChangeHandlerMessage::Error { volume_id, error });
+    }
+
+    fn on_position(&self, volume_id: VolumeId, next_usn: i64) {
+        let _ = self
+            .sender
+            .send(ChangeHandlerMessage::Position { volume_id, next_usn });
     }
 }
 
@@ -373,6 +385,21 @@ pub trait FileSystemBackend: Send + Sync {
     ///
     /// This is used to save the position for later resumption.
     fn get_journal_state(&self, volume: &VolumeInfo) -> anyhow::Result<Option<JournalState>>;
+
+    /// Read file sizes for a whole volume in bulk, without walking directories.
+    ///
+    /// Backends that cannot do this cheaply return an error; the index then
+    /// simply has no size information (search is unaffected).
+    fn scan_sizes(
+        &self,
+        volume: &VolumeInfo,
+        _progress: Option<Arc<dyn ScanProgress>>,
+    ) -> anyhow::Result<crate::types::SizeTable> {
+        Err(anyhow::anyhow!(
+            "bulk size scan is not supported for {}",
+            volume.mount_point
+        ))
+    }
 
     /// Get the backend name (e.g., "ntfs", "ext4")
     fn name(&self) -> &'static str;

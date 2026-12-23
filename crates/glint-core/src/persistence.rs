@@ -34,17 +34,17 @@
 //!   - Magic: "TGLN" (4 bytes)
 //! ```
 
+use crate::archive;
 use crate::backend::{JournalState, VolumeInfo};
 use crate::error::{GlintError, Result};
 use crate::index::{Index, VolumeIndexState};
 use crate::types::{FileRecord, IndexStats, VolumeId};
-use crate::archive;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
-use rayon::prelude::*;
 
 /// Magic bytes at the start of index files
 pub const MAGIC_HEADER: &[u8; 4] = b"GLNT";
@@ -68,7 +68,9 @@ impl IndexFlags {
     fn is_compressed(&self) -> bool {
         self.0 & 1 != 0
     }
-    fn is_chunked(&self) -> bool { self.0 & 2 != 0 }
+    fn is_chunked(&self) -> bool {
+        self.0 & 2 != 0
+    }
 }
 
 /// Header structure for the index file
@@ -100,7 +102,10 @@ impl IndexHeader {
         }
         // Accept older versions; newer versions fail.
         if self.version > INDEX_VERSION {
-            return Err(GlintError::IndexVersionMismatch { found: self.version, expected: INDEX_VERSION });
+            return Err(GlintError::IndexVersionMismatch {
+                found: self.version,
+                expected: INDEX_VERSION,
+            });
         }
 
         Ok(())
@@ -388,27 +393,50 @@ impl IndexStore {
         // v1 path (legacy): single blob (maybe compressed) containing StoredIndex
         if header.version == 1 && !flags.is_chunked() {
             let decompressed = if flags.is_compressed() {
-                lz4_flex::decompress_size_prepended(&data)
-                    .map_err(|e| GlintError::IndexCorrupted { reason: format!("Decompression failed: {}", e) })?
-            } else { data };
+                lz4_flex::decompress_size_prepended(&data).map_err(|e| {
+                    GlintError::IndexCorrupted {
+                        reason: format!("Decompression failed: {}", e),
+                    }
+                })?
+            } else {
+                data
+            };
 
-            let stored: StoredIndexV1 = bincode::deserialize(&decompressed)
-                .map_err(|e| GlintError::IndexCorrupted { reason: format!("Deserialization failed: {}", e) })?;
+            let stored: StoredIndexV1 =
+                bincode::deserialize(&decompressed).map_err(|e| GlintError::IndexCorrupted {
+                    reason: format!("Deserialization failed: {}", e),
+                })?;
 
             let mut records: Vec<FileRecord> = stored.records;
             records.par_iter_mut().for_each(|r| r.init_cache());
             let index = Index::with_capacity(records.len());
-            let mut records_by_volume: std::collections::HashMap<String, Vec<FileRecord>> = std::collections::HashMap::new();
-            for record in records { records_by_volume.entry(record.volume_id.as_str().to_string()).or_default().push(record); }
+            let mut records_by_volume: std::collections::HashMap<String, Vec<FileRecord>> =
+                std::collections::HashMap::new();
+            for record in records {
+                records_by_volume
+                    .entry(record.volume_id.as_str().to_string())
+                    .or_default()
+                    .push(record);
+            }
             for vol_state in stored.volumes {
                 let vid = vol_state.id.clone();
                 if let Some(records) = records_by_volume.remove(&vid) {
-                    let volume_info = VolumeInfo::new(VolumeId::new(&vol_state.id), &vol_state.mount_point, &vol_state.filesystem_type);
+                    let volume_info = VolumeInfo::new(
+                        VolumeId::new(&vol_state.id),
+                        &vol_state.mount_point,
+                        &vol_state.filesystem_type,
+                    );
                     index.add_volume_records(&volume_info, records);
-                    if let Some(js) = vol_state.journal_state { index.update_journal_state(&VolumeId::new(&vid), js); }
+                    if let Some(js) = vol_state.journal_state {
+                        index.update_journal_state(&VolumeId::new(&vid), js);
+                    }
                 }
             }
-            info!(records = index.len(), volumes = index.volume_states().len(), "Index loaded successfully (v1)");
+            info!(
+                records = index.len(),
+                volumes = index.volume_states().len(),
+                "Index loaded successfully (v1)"
+            );
             // Opportunistically rewrite to v2 chunked format for faster future loads
             if let Err(e) = self.save(&index) {
                 warn!(error = %e, "Failed to rewrite index to v2 format");
@@ -418,27 +446,70 @@ impl IndexStore {
 
         // v2 path: chunked
         if !flags.is_chunked() {
-            return Err(GlintError::IndexCorrupted { reason: "Expected chunked format (v2), but flag not set".to_string() });
+            return Err(GlintError::IndexCorrupted {
+                reason: "Expected chunked format (v2), but flag not set".to_string(),
+            });
         }
 
         // Parse meta and chunks from data buffer
         let mut cursor = 0usize;
-        if data.len() < 4 { return Err(GlintError::IndexCorrupted { reason: "Truncated meta length".to_string() }); }
-        let meta_len = u32::from_le_bytes([data[cursor], data[cursor+1], data[cursor+2], data[cursor+3]]) as usize; cursor += 4;
-        if cursor + meta_len > data.len() { return Err(GlintError::IndexCorrupted { reason: "Truncated meta".to_string() }); }
-        let meta_bytes = &data[cursor..cursor+meta_len]; cursor += meta_len;
-        if cursor + 4 > data.len() { return Err(GlintError::IndexCorrupted { reason: "Truncated chunk count".to_string() }); }
-        let chunk_count = u32::from_le_bytes([data[cursor], data[cursor+1], data[cursor+2], data[cursor+3]]) as usize; cursor += 4;
+        if data.len() < 4 {
+            return Err(GlintError::IndexCorrupted {
+                reason: "Truncated meta length".to_string(),
+            });
+        }
+        let meta_len = u32::from_le_bytes([
+            data[cursor],
+            data[cursor + 1],
+            data[cursor + 2],
+            data[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        if cursor + meta_len > data.len() {
+            return Err(GlintError::IndexCorrupted {
+                reason: "Truncated meta".to_string(),
+            });
+        }
+        let meta_bytes = &data[cursor..cursor + meta_len];
+        cursor += meta_len;
+        if cursor + 4 > data.len() {
+            return Err(GlintError::IndexCorrupted {
+                reason: "Truncated chunk count".to_string(),
+            });
+        }
+        let chunk_count = u32::from_le_bytes([
+            data[cursor],
+            data[cursor + 1],
+            data[cursor + 2],
+            data[cursor + 3],
+        ]) as usize;
+        cursor += 4;
 
-        let meta: StoredMeta = bincode::deserialize(meta_bytes)
-            .map_err(|e| GlintError::IndexCorrupted { reason: format!("Meta deserialization failed: {}", e) })?;
+        let meta: StoredMeta =
+            bincode::deserialize(meta_bytes).map_err(|e| GlintError::IndexCorrupted {
+                reason: format!("Meta deserialization failed: {}", e),
+            })?;
 
         let mut chunk_slices: Vec<&[u8]> = Vec::with_capacity(chunk_count);
         for _ in 0..chunk_count {
-            if cursor + 4 > data.len() { return Err(GlintError::IndexCorrupted { reason: "Truncated chunk length".to_string() }); }
-            let len = u32::from_le_bytes([data[cursor], data[cursor+1], data[cursor+2], data[cursor+3]]) as usize; cursor += 4;
-            if cursor + len > data.len() { return Err(GlintError::IndexCorrupted { reason: "Truncated chunk".to_string() }); }
-            let slice = &data[cursor..cursor+len];
+            if cursor + 4 > data.len() {
+                return Err(GlintError::IndexCorrupted {
+                    reason: "Truncated chunk length".to_string(),
+                });
+            }
+            let len = u32::from_le_bytes([
+                data[cursor],
+                data[cursor + 1],
+                data[cursor + 2],
+                data[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            if cursor + len > data.len() {
+                return Err(GlintError::IndexCorrupted {
+                    reason: "Truncated chunk".to_string(),
+                });
+            }
+            let slice = &data[cursor..cursor + len];
             cursor += len;
             chunk_slices.push(slice);
         }
@@ -448,22 +519,39 @@ impl IndexStore {
             .par_iter()
             .map(|blob| {
                 let bytes = if flags.is_compressed() {
-                    lz4_flex::decompress_size_prepended(blob)
-                        .map_err(|e| GlintError::IndexCorrupted { reason: format!("Decompression failed: {}", e) })?
-                } else { (*blob).to_vec() };
-                let mut recs: Vec<FileRecord> = bincode::deserialize(&bytes)
-                    .map_err(|e| GlintError::IndexCorrupted { reason: format!("Deserialization failed: {}", e) })?;
+                    lz4_flex::decompress_size_prepended(blob).map_err(|e| {
+                        GlintError::IndexCorrupted {
+                            reason: format!("Decompression failed: {}", e),
+                        }
+                    })?
+                } else {
+                    (*blob).to_vec()
+                };
+                let mut recs: Vec<FileRecord> =
+                    bincode::deserialize(&bytes).map_err(|e| GlintError::IndexCorrupted {
+                        reason: format!("Deserialization failed: {}", e),
+                    })?;
                 recs.par_iter_mut().for_each(|r| r.init_cache());
                 Ok::<Vec<FileRecord>, GlintError>(recs)
             })
-            .try_reduce(|| Vec::new(), |mut acc, mut v| { acc.append(&mut v); Ok::<Vec<FileRecord>, GlintError>(acc) })?;
+            .try_reduce(
+                || Vec::new(),
+                |mut acc, mut v| {
+                    acc.append(&mut v);
+                    Ok::<Vec<FileRecord>, GlintError>(acc)
+                },
+            )?;
 
         // Build the index
         let index = Index::with_capacity(all_records.len());
         // Group by volume
-        let mut records_by_volume: std::collections::HashMap<String, Vec<FileRecord>> = std::collections::HashMap::new();
+        let mut records_by_volume: std::collections::HashMap<String, Vec<FileRecord>> =
+            std::collections::HashMap::new();
         for record in all_records.drain(..) {
-            records_by_volume.entry(record.volume_id.as_str().to_string()).or_default().push(record);
+            records_by_volume
+                .entry(record.volume_id.as_str().to_string())
+                .or_default()
+                .push(record);
         }
         for vol_state in meta.volumes {
             let vid = vol_state.id.clone();
@@ -538,7 +626,9 @@ impl IndexStore {
 
 fn read_cstr(bytes: &[u8]) -> &str {
     let mut end = 0;
-    while end < bytes.len() && bytes[end] != 0 { end += 1; }
+    while end < bytes.len() && bytes[end] != 0 {
+        end += 1;
+    }
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 

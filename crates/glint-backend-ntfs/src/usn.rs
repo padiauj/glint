@@ -228,44 +228,86 @@ pub fn read_usn_records(
     // First 8 bytes are the next USN
     let next_usn = i64::from_ne_bytes(buffer[0..8].try_into().unwrap());
 
-    // Parse records
-    let mut events = Vec::new();
-    let mut offset = 8usize;
-
-    while offset + mem::size_of::<UsnRecordV2>() <= bytes_returned as usize {
-        let record_ptr = buffer.as_ptr().wrapping_add(offset) as *const UsnRecordV2;
-        let record = unsafe { &*record_ptr };
-
-        if record.record_length == 0 {
-            break;
-        }
-
-        // Extract filename
-        let name_offset = record.file_name_offset as usize;
-        let name_len = record.file_name_length as usize;
-
-        if offset + name_offset + name_len <= bytes_returned as usize {
-            let name_ptr = buffer.as_ptr().wrapping_add(offset + name_offset) as *const u16;
-            let name_slice = unsafe { std::slice::from_raw_parts(name_ptr, name_len / 2) };
-            let name = String::from_utf16_lossy(name_slice);
-
-            // Skip system files
-            if !name.starts_with('$') {
-                let event = parse_usn_record(record, name, volume_id);
-                if let Some(e) = event {
-                    events.push(e);
-                }
-            }
-        }
-
-        offset += record.record_length as usize;
-    }
+    let events = parse_usn_buffer(&buffer[8..bytes_returned as usize], volume_id);
 
     Ok((events, next_usn))
 }
 
-/// Parse a USN record into a ChangeEvent.
-fn parse_usn_record(record: &UsnRecordV2, name: String, volume_id: &VolumeId) -> Option<ChangeEvent> {
+/// The fields of a USN record we use, independent of record version.
+struct UsnFields {
+    file_reference_number: u64,
+    parent_file_reference_number: u64,
+    usn: i64,
+    reason: u32,
+    file_attributes: u32,
+}
+
+/// Parse a buffer of consecutive USN records (as returned by
+/// `FSCTL_READ_USN_JOURNAL`, without the leading next-USN) into change events.
+///
+/// Handles both record layouts: version 2 (64-bit file ids) and version 3
+/// (128-bit file ids, which Windows returns whenever the caller accepts them).
+fn parse_usn_buffer(buf: &[u8], volume_id: &VolumeId) -> Vec<ChangeEvent> {
+    let u16_at = |o: usize| buf.get(o..o + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+    let u32_at = |o: usize| buf.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u64_at = |o: usize| buf.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+
+    let mut events = Vec::new();
+    let mut offset = 0usize;
+    while let (Some(record_length), Some(major)) = (u32_at(offset), u16_at(offset + 4)) {
+        let record_length = record_length as usize;
+        if record_length < 8 || offset + record_length > buf.len() {
+            break;
+        }
+        // Offsets of the fields that follow the (version-dependent) file ids.
+        // For 128-bit ids NTFS stores the usual 64-bit reference in the low half.
+        let layout = match major {
+            2 => Some((offset + 8, offset + 16, offset + 24)),
+            3 => Some((offset + 8, offset + 24, offset + 40)),
+            _ => None, // e.g. version 4 range-tracking records: not for us
+        };
+        if let Some((file_ref, parent_ref, rest)) = layout {
+            // rest: usn(8) timestamp(8) reason(4) source(4) security(4)
+            //       attributes(4) name_length(2) name_offset(2)
+            let fields = (|| {
+                Some((
+                    UsnFields {
+                        file_reference_number: u64_at(file_ref)?,
+                        parent_file_reference_number: u64_at(parent_ref)?,
+                        usn: u64_at(rest)? as i64,
+                        reason: u32_at(rest + 16)?,
+                        file_attributes: u32_at(rest + 28)?,
+                    },
+                    u16_at(rest + 32)? as usize,
+                    u16_at(rest + 34)? as usize,
+                ))
+            })();
+            if let Some((fields, name_len, name_off)) = fields {
+                let start = offset + name_off;
+                if name_off + name_len <= record_length {
+                    if let Some(raw) = buf.get(start..start + name_len) {
+                        let units: Vec<u16> = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let name = String::from_utf16_lossy(&units);
+                        // Skip system files
+                        if !name.is_empty() && !name.starts_with('$') {
+                            if let Some(e) = parse_usn_record(&fields, name, volume_id) {
+                                events.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset += record_length;
+    }
+    events
+}
+
+/// Turn a USN record into a ChangeEvent.
+fn parse_usn_record(record: &UsnFields, name: String, volume_id: &VolumeId) -> Option<ChangeEvent> {
     let file_id = FileId::new(record.file_reference_number & 0x0000FFFFFFFFFFFF);
     let parent_id = {
         let pid = record.parent_file_reference_number & 0x0000FFFFFFFFFFFF;
@@ -494,7 +536,13 @@ fn watch_loop(
                     );
                     handler.on_change(event);
                 }
-                current_usn = next_usn;
+                if next_usn != current_usn {
+                    current_usn = next_usn;
+                    handler.on_position(volume_id.clone(), next_usn);
+                    // There may be more waiting (e.g. catching up after the
+                    // watcher was off): keep reading without pausing.
+                    continue;
+                }
             }
             Err(NtfsError::UsnJournalTruncated { .. }) => {
                 warn!(volume = %volume_id, "Journal truncated during watch");
@@ -520,6 +568,75 @@ fn watch_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build one USN record of the given version.
+    fn usn_record(major: u16, file: u64, parent: u64, usn: i64, reason: u32, attrs: u32, name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let header = if major == 2 { 60 } else { 76 };
+        let len = (header + units.len() * 2 + 7) & !7;
+        let mut r = vec![0u8; len];
+        r[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        r[4..6].copy_from_slice(&major.to_le_bytes());
+        let rest = if major == 2 {
+            r[8..16].copy_from_slice(&file.to_le_bytes());
+            r[16..24].copy_from_slice(&parent.to_le_bytes());
+            24
+        } else {
+            r[8..16].copy_from_slice(&file.to_le_bytes()); // low half of FILE_ID_128
+            r[24..32].copy_from_slice(&parent.to_le_bytes());
+            40
+        };
+        r[rest..rest + 8].copy_from_slice(&usn.to_le_bytes());
+        r[rest + 16..rest + 20].copy_from_slice(&reason.to_le_bytes());
+        r[rest + 28..rest + 32].copy_from_slice(&attrs.to_le_bytes());
+        r[rest + 32..rest + 34].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+        r[rest + 34..rest + 36].copy_from_slice(&(header as u16).to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            r[header + i * 2..header + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        r
+    }
+
+    #[test]
+    fn parses_v2_and_v3_records() {
+        let seq = 7u64 << 48; // sequence number in the top 16 bits is ignored
+        for major in [2u16, 3] {
+            let mut buf = Vec::new();
+            // create without close: not reported yet
+            buf.extend(usn_record(major, seq | 100, seq | 5, 10, USN_REASON_FILE_CREATE, 0, "new.txt"));
+            buf.extend(usn_record(major, seq | 100, seq | 5, 11, USN_REASON_FILE_CREATE | USN_REASON_CLOSE, 0, "new.txt"));
+            buf.extend(usn_record(major, 101, 100, 12, USN_REASON_FILE_CREATE | USN_REASON_CLOSE, FILE_ATTRIBUTE_DIRECTORY, "Ordner ü"));
+            buf.extend(usn_record(major, 100, 5, 13, USN_REASON_RENAME_OLD_NAME, 0, "new.txt"));
+            buf.extend(usn_record(major, 100, 101, 14, USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE, 0, "renamed.txt"));
+            buf.extend(usn_record(major, 100, 101, 15, USN_REASON_DATA_EXTEND | USN_REASON_CLOSE, 0, "renamed.txt"));
+            buf.extend(usn_record(major, 100, 101, 16, USN_REASON_FILE_DELETE | USN_REASON_CLOSE, 0, "renamed.txt"));
+            buf.extend(usn_record(major, 102, 5, 17, USN_REASON_FILE_CREATE | USN_REASON_CLOSE, 0, "$hidden"));
+            buf.extend(usn_record(4, 103, 5, 18, USN_REASON_FILE_CREATE | USN_REASON_CLOSE, 0, "v4"));
+
+            let events = parse_usn_buffer(&buf, &VolumeId::new("V"));
+            let got: Vec<_> = events
+                .iter()
+                .map(|e| (e.kind, e.file_id.as_u64(), e.parent_id.map(|p| p.as_u64()), e.new_name.clone().unwrap_or(e.name.clone()), e.is_dir, e.sequence))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (ChangeKind::Created, 100, Some(5), "new.txt".to_string(), false, 11),
+                    (ChangeKind::Created, 101, Some(100), "Ordner ü".to_string(), true, 12),
+                    (ChangeKind::Renamed, 100, Some(101), "renamed.txt".to_string(), false, 14),
+                    (ChangeKind::Modified, 100, Some(101), "renamed.txt".to_string(), false, 15),
+                    (ChangeKind::Deleted, 100, Some(101), "renamed.txt".to_string(), false, 16),
+                ],
+                "record version {major}"
+            );
+        }
+        // Truncated or nonsensical input must not panic.
+        let rec = usn_record(3, 1, 5, 1, USN_REASON_FILE_CREATE | USN_REASON_CLOSE, 0, "abc.txt");
+        for cut in 0..rec.len() {
+            parse_usn_buffer(&rec[..cut], &VolumeId::new("V"));
+        }
+        assert!(parse_usn_buffer(&[0xFF; 64], &VolumeId::new("V")).is_empty());
+    }
 
     #[test]
     #[ignore] // Requires admin privileges

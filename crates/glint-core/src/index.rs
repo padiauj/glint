@@ -38,13 +38,14 @@ use tracing::{debug, info, instrument, warn};
 /// ## Example
 ///
 /// ```rust
-/// use glint_core::{Index, SearchQuery};
+/// use glint_core::index::Index;
+/// use glint_core::SearchQuery;
 ///
 /// let mut index = Index::new();
 ///
 /// // Search the index
 /// let query = SearchQuery::substring("readme");
-/// for result in index.search(&query).take(100) {
+/// for result in index.search(&query).into_iter().take(100) {
 ///     println!("{}: {}", result.record.name, result.record.path);
 /// }
 /// ```
@@ -69,7 +70,7 @@ pub struct Index {
 }
 
 /// State tracking for an indexed volume
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VolumeIndexState {
     /// Volume information
     pub info: VolumeInfo,
@@ -701,8 +702,10 @@ mod tests {
         let index = Index::new();
         index.add_volume_records(&make_volume_info(), make_test_records());
 
-        let query = SearchQuery::substring("")
-            .with_filter(crate::search::SearchFilter::Extensions(vec!["rs".to_string()]));
+        let query =
+            SearchQuery::substring("").with_filter(crate::search::SearchFilter::Extensions(vec![
+                "rs".to_string(),
+            ]));
         let results = index.search(&query);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].record.name, "main.rs");

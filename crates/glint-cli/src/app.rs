@@ -1,20 +1,32 @@
 //! Application state management.
 
 use glint_backend_ntfs::NtfsBackend;
-use glint_core::{Config, FileSystemBackend, Index, IndexStore};
+use glint_core::ipc::{RemoteEngine, ServiceInfo};
+use glint_core::{
+    Config, FileSystemBackend, FlatEngine, SearchEngine, SearchQuery, SearchResult, VolumeId,
+    VolumeInfo,
+};
 use std::sync::Arc;
-use tracing::info;
+use std::time::Instant;
+use tracing::warn;
 
 /// Shared application state.
+///
+/// If the Glint service is running, searches go to it (always current, no
+/// index to load). Otherwise the per-user index file is loaded and used
+/// directly.
 pub struct App {
     /// Configuration
     pub config: Config,
 
-    /// The file index
-    pub index: Arc<Index>,
+    /// The search engine: the service if it is running, else the local index
+    pub engine: Arc<dyn SearchEngine>,
 
-    /// Index persistence
-    pub store: IndexStore,
+    /// Connection to the service, when one is running
+    pub remote: Option<Arc<RemoteEngine>>,
+
+    /// The per-user index (left unloaded while the service is in use)
+    pub index: Arc<FlatEngine>,
 
     /// Filesystem backend
     pub backend: Arc<NtfsBackend>,
@@ -22,69 +34,161 @@ pub struct App {
 
 impl App {
     /// Create a new application instance.
-    pub fn new(config: Config) -> anyhow::Result<Self> {
+    ///
+    /// With `local` set, the service is ignored even if it is running.
+    pub fn new(config: Config, local: bool) -> anyhow::Result<Self> {
         let data_dir = config.index_dir()?;
-        let store = IndexStore::new(&data_dir);
-        let index = Arc::new(store.load_or_new());
         let backend = Arc::new(NtfsBackend::new());
 
-        info!(
-            data_dir = %data_dir.display(),
-            records = index.len(),
-            "Application initialized"
-        );
+        if !local {
+            if let Some(remote) = RemoteEngine::connect().map(Arc::new) {
+                return Ok(App {
+                    config,
+                    engine: remote.clone(),
+                    remote: Some(remote),
+                    index: Arc::new(FlatEngine::at(&data_dir)),
+                    backend,
+                });
+            }
+        }
 
+        let index = Arc::new(FlatEngine::open(&data_dir)?);
         Ok(App {
             config,
+            engine: index.clone(),
+            remote: None,
             index,
-            store,
             backend,
         })
     }
 
-    /// Save the current index to disk.
-    pub fn save_index(&self) -> anyhow::Result<()> {
-        self.store.save(&self.index)?;
-        Ok(())
+    /// Search, returning up to `limit` results and the total match count.
+    pub fn search_counted(&self, query: &SearchQuery, limit: usize) -> anyhow::Result<(Vec<SearchResult>, usize)> {
+        match &self.remote {
+            Some(remote) => Ok(remote.search_counted(query, limit)?),
+            None => Ok(self.index.search_counted(query, limit)),
+        }
     }
 
-    /// Rebuild the index from scratch.
-    pub fn rebuild_index(&self, volumes: &[String]) -> anyhow::Result<()> {
-        use glint_core::backend::LoggingProgress;
+    /// Status as reported by the service, if it is in use.
+    pub fn service_info(&self) -> Option<ServiceInfo> {
+        self.remote.as_ref().and_then(|r| r.info())
+    }
 
-        self.index.clear();
+    /// Fraction of a volume's files with a known size.
+    pub fn size_coverage(&self, volume: &VolumeId) -> f64 {
+        match self.service_info() {
+            Some(info) => info
+                .volumes
+                .iter()
+                .position(|v| &v.info.id == volume)
+                .and_then(|i| info.size_coverage.get(i).copied())
+                .unwrap_or(0.0),
+            None => self.index.size_coverage(volume),
+        }
+    }
 
-        let available_volumes = self.backend.list_volumes()?;
+    /// An in-process copy of the index, for analyses that need all of it
+    /// (disk usage). With the service running this is a snapshot of its index.
+    pub fn snapshot(&self) -> anyhow::Result<Arc<FlatEngine>> {
+        match &self.remote {
+            Some(remote) => {
+                let dir = remote.flush()?;
+                let snapshot = FlatEngine::at(dir);
+                snapshot.reload()?;
+                Ok(Arc::new(snapshot))
+            }
+            None => Ok(self.index.clone()),
+        }
+    }
 
-        let volumes_to_index: Vec<_> = if volumes.is_empty() {
-            available_volumes
+    /// Volumes selected by the configuration or by explicit request.
+    pub fn volumes_to_index(&self, requested: &[String]) -> anyhow::Result<Vec<VolumeInfo>> {
+        let available = self.backend.list_volumes()?;
+        Ok(if requested.is_empty() {
+            available
                 .into_iter()
                 .filter(|v| self.config.should_index_volume(&v.mount_point))
                 .collect()
         } else {
-            available_volumes
+            available
                 .into_iter()
                 .filter(|v| {
-                    volumes.iter().any(|requested| {
-                        v.mount_point
-                            .to_lowercase()
-                            .starts_with(&requested.to_lowercase())
+                    requested.iter().any(|r| {
+                        v.mount_point.to_lowercase().starts_with(&r.to_lowercase())
                     })
                 })
                 .collect()
-        };
+        })
+    }
 
-        for volume in volumes_to_index {
-            info!(volume = %volume.mount_point, "Indexing volume");
-
-            let progress = Arc::new(LoggingProgress::new(&volume.mount_point));
-            let records = self.backend.full_scan(&volume, Some(progress))?;
-
-            self.index.add_volume_records(&volume, records);
+    /// Rebuild the local index from scratch.
+    pub fn rebuild_index(&self, volumes: &[String]) -> anyhow::Result<()> {
+        for volume in self.volumes_to_index(volumes)? {
+            let report = index_volume(&self.backend, &self.index, volume)?;
+            println!("  {}", report);
         }
 
-        self.save_index()?;
-
+        let start = Instant::now();
+        self.index.save()?;
+        println!("  index saved in {:.2}s", start.elapsed().as_secs_f64());
         Ok(())
     }
+}
+
+/// Scan one volume into `index`: names, then sizes. Returns the volume (with
+/// the journal position to resume watching from) and a one-line report.
+pub fn scan_volume(
+    backend: &NtfsBackend,
+    index: &FlatEngine,
+    mut volume: VolumeInfo,
+) -> anyhow::Result<(VolumeInfo, String)> {
+    use glint_core::backend::LoggingProgress;
+
+    // Note the journal position *before* scanning so that watching can replay
+    // anything that changed during the scan.
+    if let Ok(state) = backend.get_journal_state(&volume) {
+        volume.journal_state = state;
+    }
+
+    let start = Instant::now();
+    let progress = Arc::new(LoggingProgress::new(&volume.mount_point));
+    let records = backend.full_scan(&volume, Some(progress))?;
+    let scanned = start.elapsed();
+    let had_sizes = records.iter().any(|r| r.size.is_some());
+    let count = records.len();
+
+    let start = Instant::now();
+    index.add_volume_records(&volume, records);
+    let mut report = format!(
+        "{} {} entries scanned in {:.2}s, indexed in {:.2}s",
+        volume.mount_point,
+        count,
+        scanned.as_secs_f64(),
+        start.elapsed().as_secs_f64()
+    );
+
+    // File sizes come straight from the MFT (needs Administrator).
+    if !had_sizes {
+        let start = Instant::now();
+        match backend.scan_sizes(&volume, None) {
+            Ok(table) => {
+                let applied = index.apply_sizes(&volume.id, &table);
+                report.push_str(&format!(
+                    "; sizes for {} files read from the MFT in {:.2}s",
+                    applied,
+                    start.elapsed().as_secs_f64()
+                ));
+            }
+            Err(e) => {
+                warn!(volume = %volume.mount_point, error = %e, "No file sizes");
+                report.push_str(&format!("; file sizes unavailable: {}", e));
+            }
+        }
+    }
+    Ok((volume, report))
+}
+
+fn index_volume(backend: &NtfsBackend, index: &FlatEngine, volume: VolumeInfo) -> anyhow::Result<String> {
+    scan_volume(backend, index, volume).map(|(_, report)| report)
 }

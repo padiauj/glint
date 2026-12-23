@@ -117,11 +117,13 @@ impl GlintError {
     }
 }
 
-impl From<bincode::Error> for GlintError {
-    fn from(err: bincode::Error) -> Self {
+impl From<Box<bincode::ErrorKind>> for GlintError {
+    fn from(err: Box<bincode::ErrorKind>) -> Self {
         GlintError::Serialization(err.to_string())
     }
 }
+
+// Legacy persistence used `bincode`; it has been removed.
 
 #[cfg(test)]
 mod tests {

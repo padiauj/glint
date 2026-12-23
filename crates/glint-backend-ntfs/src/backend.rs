@@ -4,13 +4,13 @@
 //! on Windows. It combines MFT scanning and USN journal monitoring.
 
 use crate::error::NtfsError;
-use crate::mft::{scan_mft, scan_recursive};
+use crate::mft::{scan_mft, scan_recursive, scan_sizes};
 use crate::usn::{get_journal_state, UsnWatcher};
 use crate::volume::enumerate_ntfs_volumes;
 use glint_core::backend::{
     ChangeHandler, FileSystemBackend, JournalState, ScanProgress, VolumeInfo, WatchHandle,
 };
-use glint_core::types::FileRecord;
+use glint_core::types::{FileRecord, SizeTable};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -45,6 +45,13 @@ impl NtfsBackend {
     /// to avoid the overhead of failed access attempts.
     pub fn without_mft() -> Self {
         NtfsBackend { try_mft: false }
+    }
+
+    /// Open a per-file size probe for a volume (requires elevation).
+    pub fn size_probe(&self, volume: &VolumeInfo) -> anyhow::Result<crate::mft::SizeProbe> {
+        let ntfs_info = crate::volume::get_volume_info(&volume.mount_point)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        crate::mft::SizeProbe::open(&ntfs_info).map_err(|e| anyhow::anyhow!("{}", e))
     }
 
     /// Check if we have elevated privileges.
@@ -171,6 +178,16 @@ impl FileSystemBackend for NtfsBackend {
             }
             Err(e) => Err(anyhow::anyhow!("{}", e)),
         }
+    }
+
+    fn scan_sizes(
+        &self,
+        volume: &VolumeInfo,
+        progress: Option<Arc<dyn ScanProgress>>,
+    ) -> anyhow::Result<SizeTable> {
+        let ntfs_info = crate::volume::get_volume_info(&volume.mount_point)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        scan_sizes(&ntfs_info, progress).map_err(|e| anyhow::anyhow!("{}", e))
     }
 
     fn name(&self) -> &'static str {

@@ -1,6 +1,6 @@
 //! UI components for the Glint GUI.
 
-use crate::app::{format_number, format_size, GlintApp};
+use crate::app::{format_number, format_size, GlintApp, IndexPhase, View};
 use crate::service::ServiceStatus;
 use eframe::egui::{self, Color32, RichText, Sense};
 
@@ -57,7 +57,7 @@ pub fn menu_bar(ctx: &egui::Context, app: &mut GlintApp) {
                     if status == ServiceStatus::Unknown {
                         app.refresh_service_status();
                     } else {
-                        app.toggle_service();
+                        app.toggle_service(ctx);
                     }
                     ui.close_menu();
                 }
@@ -65,9 +65,7 @@ pub fn menu_bar(ctx: &egui::Context, app: &mut GlintApp) {
                 if status != ServiceStatus::NotInstalled {
                     ui.separator();
                     if ui.button("Uninstall Service").clicked() {
-                        if let Err(e) = crate::service::request_elevation_for_service("uninstall") {
-                            app.status_message = format!("Failed: {}", e);
-                        }
+                        app.service_operation("uninstall", ctx);
                         ui.close_menu();
                     }
                 }
@@ -86,6 +84,11 @@ pub fn menu_bar(ctx: &egui::Context, app: &mut GlintApp) {
                     ui.close_menu();
                 }
             });
+
+            // View switcher
+            ui.separator();
+            ui.selectable_value(&mut app.view, View::Search, "🔍 Search");
+            ui.selectable_value(&mut app.view, View::DiskUsage, "📊 Disk Usage");
         });
     });
 }
@@ -117,7 +120,7 @@ pub fn top_panel(ctx: &egui::Context, app: &mut GlintApp) {
             }
 
             // Auto-search as you type
-            if app.search.should_search(app.index.generation()) {
+            if app.search.should_search(0) {
                 app.search.search();
             }
 
@@ -147,7 +150,10 @@ pub fn top_panel(ctx: &egui::Context, app: &mut GlintApp) {
 
         // Filter row
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut app.search.files_only, "Files only").changed() {
+            if ui
+                .checkbox(&mut app.search.files_only, "Files only")
+                .changed()
+            {
                 app.search.dirs_only &= !app.search.files_only;
                 app.search.mark_dirty();
             }
@@ -155,7 +161,10 @@ pub fn top_panel(ctx: &egui::Context, app: &mut GlintApp) {
                 app.search.dirs_only = false;
             }
 
-            if ui.checkbox(&mut app.search.dirs_only, "Folders only").changed() {
+            if ui
+                .checkbox(&mut app.search.dirs_only, "Folders only")
+                .changed()
+            {
                 app.search.files_only &= !app.search.dirs_only;
                 app.search.mark_dirty();
             }
@@ -165,7 +174,10 @@ pub fn top_panel(ctx: &egui::Context, app: &mut GlintApp) {
 
             ui.separator();
 
-            if ui.checkbox(&mut app.search.case_sensitive, "Case sensitive").changed() {
+            if ui
+                .checkbox(&mut app.search.case_sensitive, "Case sensitive")
+                .changed()
+            {
                 app.search.mark_dirty();
             }
             if ui.checkbox(&mut app.search.use_regex, "Regex").changed() {
@@ -197,9 +209,16 @@ pub fn bottom_panel(ctx: &egui::Context, app: &mut GlintApp) {
                 ui.label(&app.status_message);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if app.remote.is_some() {
+                        ui.label(RichText::new("● Live").small().color(Color32::from_rgb(90, 200, 110)))
+                            .on_hover_text("Connected to the Glint service: the index follows file changes as they happen");
+                    } else {
+                        ui.label(RichText::new("○ Local index").small().color(Color32::GRAY))
+                            .on_hover_text("The Glint service is not running: results reflect the last index build (Service menu to install it)");
+                    }
                     ui.label(
                         RichText::new(
-                            "F5: Reload | Ctrl+L: Focus | Enter: Open | Ctrl+C: Copy Path",
+                            "F5: Reload | Ctrl+L: Focus | Enter: Open | Ctrl+C: Copy Path  ",
                         )
                         .small()
                         .color(Color32::GRAY),
@@ -475,7 +494,7 @@ pub fn settings_window(ctx: &egui::Context, app: &mut GlintApp) {
                 ui.separator();
 
                 ui.heading("Index");
-                let stats = app.index.stats();
+                let stats = app.engine.stats();
                 ui.label(format!(
                     "Files: {}",
                     format_number(stats.total_files as usize)
@@ -627,7 +646,7 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
             );
             ui.label(
                 egui::RichText::new(
-                    "The background service monitors file changes and keeps the index up-to-date.",
+                    "Recommended. The service indexes in seconds (it can read the MFT), keeps the index current, and needs administrator approval once.",
                 )
                 .small()
                 .weak(),
@@ -635,9 +654,50 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
 
             ui.add_space(15.0);
 
+            if app.indexing {
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Indexing in progress...").strong());
+                if let Some(p) = &app.index_progress {
+                    if let Some(v) = &p.volume {
+                        ui.label(format!("Volume: {}", v));
+                    }
+                    match p.phase {
+                        IndexPhase::Scanning => {
+                            ui.label(format!(
+                                "Reading file names: {} files, {} folders",
+                                format_number(p.files_scanned as usize),
+                                format_number(p.dirs_scanned as usize)
+                            ));
+                        }
+                        IndexPhase::Building => {
+                            ui.label("Building index...");
+                        }
+                        IndexPhase::Sizes => {
+                            let frac = if p.dirs_scanned > 0 {
+                                p.files_scanned as f32 / p.dirs_scanned as f32
+                            } else {
+                                0.0
+                            };
+                            ui.label("Reading file sizes from the MFT...");
+                            ui.add(egui::ProgressBar::new(frac).show_percentage());
+                        }
+                        IndexPhase::Saving => {
+                            ui.label("Saving index...");
+                        }
+                    }
+                }
+                if let Some(t) = app.index_started_at {
+                    ui.label(format!("Elapsed: {:.0}s", t.elapsed().as_secs_f64()));
+                }
+                ui.add(egui::Spinner::new());
+                ui.add_space(10.0);
+            }
+
             // Build button
             ui.horizontal(|ui| {
-                if ui.button("Build Index").clicked() {
+                let build_btn = ui.add_enabled(!app.indexing, egui::Button::new("Build Index"));
+                if build_btn.clicked() {
                     // Collect selected volumes
                     let selected: Vec<char> = app
                         .available_volumes
@@ -648,32 +708,23 @@ pub fn index_builder_window(ctx: &egui::Context, app: &mut GlintApp) {
 
                     if !selected.is_empty() {
                         // Trigger async index rebuild (non-blocking)
-                        app.start_index_build();
+                        // Never blocks: indexing happens in the background
+                        // service or on a worker thread.
+                        app.start_index_build(ctx);
 
-                        // Install and start service if requested
-                        if app.enable_service_on_index {
-                            #[cfg(windows)]
-                            {
-                                use crate::service;
-                                if let Err(e) = service::install_service() {
-                                    app.status_message =
-                                        format!("Failed to install service: {}", e);
-                                } else if let Err(e) = service::start_service() {
-                                    app.status_message =
-                                        format!("Service installed but failed to start: {}", e);
-                                } else {
-                                    app.refresh_service_status();
-                                }
-                            }
+                        // Keep the window open while indexing to show progress.
+                        if !app.indexing {
+                            app.show_index_builder = false;
                         }
-
-                        app.show_index_builder = false;
                     } else {
                         app.status_message = "Please select at least one volume".to_string();
                     }
                 }
 
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .add_enabled(!app.indexing, egui::Button::new("Cancel"))
+                    .clicked()
+                {
                     app.show_index_builder = false;
                 }
             });

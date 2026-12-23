@@ -15,10 +15,11 @@ pub fn run(
     extensions: Vec<String>,
     search_path: bool,
     output: OutputFormat,
+    local: bool,
 ) -> anyhow::Result<()> {
-    let app = App::new(config)?;
+    let app = App::new(config, local)?;
 
-    if app.index.is_empty() {
+    if app.engine.stats().total_entries() == 0 {
         eprintln!("Index is empty. Run 'glint index' first.");
         return Ok(());
     }
@@ -41,7 +42,7 @@ pub fn run(
     }
 
     let start = Instant::now();
-    let results = app.index.search_limited(&query, limit);
+    let (results, total) = app.search_counted(&query, limit)?;
     let elapsed = start.elapsed();
 
     match output {
@@ -58,11 +59,20 @@ pub fn run(
             }
 
             eprintln!();
-            eprintln!(
-                "Found {} results in {:.3}ms",
-                results.len(),
-                elapsed.as_secs_f64() * 1000.0
-            );
+            if total > results.len() {
+                eprintln!(
+                    "Showing {} of {} results ({:.3}ms; raise --limit to see more)",
+                    results.len(),
+                    total,
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            } else {
+                eprintln!(
+                    "Found {} results in {:.3}ms",
+                    results.len(),
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
         }
         OutputFormat::Json => {
             let json_results: Vec<serde_json::Value> = results

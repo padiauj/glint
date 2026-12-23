@@ -86,14 +86,55 @@ glint i
 - `Ctrl+D` - Toggle directories only
 - `Esc` - Exit
 
-### Monitor for Changes
+### Background Service (always-current index)
 
-Keep the index up-to-date with real-time monitoring:
+Like Everything, Glint can run a small Windows service that keeps the index in
+memory, follows the NTFS change journal so it stays current, and answers
+searches instantly for the CLI and the GUI:
+
+```powershell
+# As Administrator: installs to C:\Program Files\Glint, starts now and at boot
+glint service install
+
+glint service status      # is it installed / running / answering?
+glint service stop
+glint service start
+glint service uninstall   # removes the service and its index
+```
+
+- The first start scans each NTFS volume; after that, restarts catch up by
+  replaying the change journal from where the saved index left off.
+- While it runs, `glint query`, `glint status`, `glint du`, the TUI and the GUI
+  all use it automatically (the GUI shows "Live"). Pass `--local` to use a
+  private per-user index instead.
+- The index lives in `C:\ProgramData\glint` (plus `service.log`). An optional
+  `glint.toml` there selects volumes, same format as the user config.
+- Any locally logged-on user can query file *names* through the service
+  (remote connections are refused), as with Everything.
+
+Without the service, `glint watch` does the same job in the foreground for the
+per-user index (run it as Administrator).
+
+### Disk Usage
+
+See what is taking up space, largest first. File sizes are read straight from
+the NTFS Master File Table while indexing (no directory walk), so this needs an
+index built as Administrator.
 
 ```bash
-# Run as Administrator for USN journal access
-glint watch --foreground
+# Largest folders/files at the root of every indexed volume
+glint du
+
+# Drill into a folder
+glint du C:\Users --top 10
+
+# Logical file sizes instead of space allocated on disk
+glint du --logical
 ```
+
+The GUI has the same data as a WizTree-style treemap under **Disk Usage**
+(or start it there with `glint-gui --disk-usage [PATH]`). Double-click to zoom
+into a folder, Backspace to go up, right-click for Open / Show in Explorer.
 
 ### Other Commands
 

@@ -90,14 +90,38 @@ mod windows_installer {
             .and_then(|key| key.get_value("DisplayVersion").ok())
     }
 
-    /// Check if current version is newer than installed
+    /// Check if this executable should replace the installed one.
     pub fn needs_update() -> bool {
         match get_installed_version() {
             Some(installed) => {
                 // Simple version comparison (works for semver)
                 APP_VERSION > installed.as_str()
+                    || (APP_VERSION == installed.as_str() && is_newer_build())
             }
             None => true, // Not installed = needs install
+        }
+    }
+
+    /// Same version number, but is this file a later build than the installed
+    /// one? Without this, a rebuilt app never replaces the installed copy and
+    /// the Start Menu keeps launching the old program.
+    fn is_newer_build() -> bool {
+        let modified = |p: &std::path::Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        let (Ok(current), Ok(paths)) = (env::current_exe(), InstallPaths::new()) else {
+            return false;
+        };
+        build_is_newer(modified(&current), modified(&paths.exe_path))
+    }
+
+    /// `current`/`installed` are the files' modification times.
+    pub(crate) fn build_is_newer(
+        current: Option<std::time::SystemTime>,
+        installed: Option<std::time::SystemTime>,
+    ) -> bool {
+        match (current, installed) {
+            (Some(current), Some(installed)) => current > installed,
+            (Some(_), None) => true,
+            _ => false,
         }
     }
 
@@ -139,6 +163,15 @@ mod windows_installer {
         // Copy current exe to install location
         fs::copy(&current_exe, &paths.exe_path)?;
         info!("Copied executable to {:?}", paths.exe_path);
+
+        // The command-line tool implements the background service; keep a
+        // copy next to the GUI so the Service menu can find it.
+        if let Some(cli) = current_exe.parent().map(|d| d.join("glint.exe")).filter(|p| p.exists()) {
+            match fs::copy(&cli, paths.install_dir.join("glint.exe")) {
+                Ok(_) => info!("Copied glint.exe to {:?}", paths.install_dir),
+                Err(e) => warn!("Could not copy glint.exe: {}", e),
+            }
+        }
 
         // Create Start Menu shortcut
         if let Err(e) = create_shortcut(&paths) {
@@ -310,6 +343,23 @@ pub fn is_installed_instance() -> bool {
 #[cfg(not(windows))]
 pub fn is_installed() -> bool {
     false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows_installer::build_is_newer;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_later_build_of_the_same_version_replaces_the_installed_one() {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let new = old + Duration::from_secs(60);
+        assert!(build_is_newer(Some(new), Some(old)));
+        assert!(!build_is_newer(Some(old), Some(new)));
+        assert!(!build_is_newer(Some(old), Some(old)));
+        assert!(build_is_newer(Some(new), None)); // nothing installed
+        assert!(!build_is_newer(None, Some(old)));
+    }
 }
 
 #[cfg(not(windows))]

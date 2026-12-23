@@ -417,8 +417,19 @@ fn build_paths(
         "Raw records before filtering"
     );
 
-    // Build paths for all records
+    // Build paths for all records. Each directory's path is computed once and
+    // reused for everything inside it, so this is linear in the number of
+    // records rather than records x depth.
     let mut result = Vec::with_capacity(raw_records.len());
+    let mount = mount_point.trim_end_matches('\\');
+    let root_prefix = format!("{}\\", mount);
+    let mut prefixes = DirPrefixes {
+        records: &raw_records,
+        id_to_index: &id_to_index,
+        root: &root_prefix,
+        memo: HashMap::new(),
+        chain: Vec::new(),
+    };
 
     for raw in &raw_records {
         // Skip system files with empty names or special names
@@ -426,8 +437,10 @@ fn build_paths(
             continue;
         }
 
-        // Build the path by walking up the tree
-        let path = build_single_path(&raw_records, &id_to_index, raw, mount_point);
+        let prefix = prefixes.of_parent(raw.parent_id);
+        let mut path = String::with_capacity(prefix.len() + raw.name.len());
+        path.push_str(prefix);
+        path.push_str(&raw.name);
 
         let record = FileRecord::new(
             raw.file_id,
@@ -451,7 +464,76 @@ fn build_paths(
     result
 }
 
-/// Build a path for a single record.
+/// Maximum directory nesting followed before assuming a parent loop. Windows
+/// paths are limited to 32,767 characters, so no real path is deeper.
+const MAX_DEPTH: usize = 16_384;
+
+/// Memoized "path of this directory, with trailing separator".
+struct DirPrefixes<'a> {
+    records: &'a [RawFileRecord],
+    id_to_index: &'a HashMap<u64, usize>,
+    /// Prefix of entries directly under the volume root, e.g. `C:\`.
+    root: &'a str,
+    memo: HashMap<usize, String>,
+    chain: Vec<usize>,
+}
+
+impl DirPrefixes<'_> {
+    /// Does this directory contribute a path component? System entries
+    /// (`$Extend`, the root's own `.` entry) are walked through but not shown.
+    fn visible(name: &str) -> bool {
+        !name.is_empty() && !name.starts_with('$') && name != "."
+    }
+
+    /// Path prefix for children of the directory with file id `parent`.
+    fn of_parent(&mut self, parent: Option<FileId>) -> &str {
+        // Walk up until we reach a directory whose prefix is already known
+        // (or the root), remembering the directories passed on the way.
+        self.chain.clear();
+        let mut current = parent;
+        let mut known: Option<usize> = None;
+        while let Some(id) = current {
+            let Some(&idx) = self.id_to_index.get(&id.as_u64()) else { break };
+            if self.memo.contains_key(&idx) {
+                known = Some(idx);
+                break;
+            }
+            if self.chain.len() >= MAX_DEPTH {
+                warn!(dir = %self.records[idx].name, "Path depth exceeded maximum, possible loop");
+                break;
+            }
+            self.chain.push(idx);
+            current = self.records[idx].parent_id;
+            // The NTFS root directory is its own parent.
+            if current == Some(self.records[idx].file_id) {
+                break;
+            }
+        }
+
+        // Fill in prefixes from the top down.
+        let mut last = known;
+        while let Some(idx) = self.chain.pop() {
+            let base = last.map_or(self.root, |k| self.memo[&k].as_str());
+            let name = &self.records[idx].name;
+            let prefix = if Self::visible(name) {
+                let mut p = String::with_capacity(base.len() + name.len() + 1);
+                p.push_str(base);
+                p.push_str(name);
+                p.push('\\');
+                p
+            } else {
+                base.to_string()
+            };
+            self.memo.insert(idx, prefix);
+            last = Some(idx);
+        }
+        last.map_or(self.root, |k| self.memo[&k].as_str())
+    }
+}
+
+/// Reference implementation: build a path for a single record by walking up
+/// the tree. Kept as the oracle for the memoized version's tests.
+#[cfg(test)]
 fn build_single_path(
     records: &[RawFileRecord],
     id_to_index: &HashMap<u64, usize>,
@@ -460,17 +542,12 @@ fn build_single_path(
 ) -> String {
     let mut path_parts = vec![record.name.clone()];
     let mut current_parent = record.parent_id;
-
-    // Walk up the tree (with loop detection)
     let mut depth = 0;
-    const MAX_DEPTH: usize = 256;
 
     while let Some(parent_id) = current_parent {
-        if depth >= MAX_DEPTH {
-            warn!(file = %record.name, "Path depth exceeded maximum, possible loop");
+        if depth >= 256 {
             break;
         }
-
         if let Some(&idx) = id_to_index.get(&parent_id.as_u64()) {
             let parent = &records[idx];
             if !parent.name.is_empty() && !parent.name.starts_with('$') && parent.name != "." {
@@ -480,16 +557,112 @@ fn build_single_path(
         } else {
             break;
         }
-
         depth += 1;
     }
 
-    // Reverse to get root-to-file order
     path_parts.reverse();
-
-    // Build the full path
     let mount = mount_point.trim_end_matches('\\');
     format!("{}\\{}", mount, path_parts.join("\\"))
+}
+
+/// Looks up the current size of individual files by record number, using
+/// `FSCTL_GET_NTFS_FILE_RECORD`. Used to keep sizes current as files change.
+pub struct SizeProbe {
+    handle: SafeHandle,
+    buf: Vec<u8>,
+}
+
+impl SizeProbe {
+    /// Open a probe for a volume (requires elevation).
+    pub fn open(volume_info: &NtfsVolumeInfo) -> Result<Self, NtfsError> {
+        let handle = open_volume(&volume_info.device_path())?;
+        let data = get_ntfs_volume_data(&handle)?;
+        // Output is a 12-byte header followed by the file record.
+        let buf = vec![0u8; 16 + data.bytes_per_file_record_segment as usize];
+        Ok(SizeProbe { handle, buf })
+    }
+
+    /// `(logical size, bytes allocated)` of a file, if it can be determined.
+    pub fn get(&mut self, id: FileId) -> Option<(u64, u64)> {
+        use windows::Win32::System::Ioctl::FSCTL_GET_NTFS_FILE_RECORD;
+
+        let wanted = id.as_u64() & 0x0000_FFFF_FFFF_FFFF;
+        let input = wanted as i64;
+        let mut returned = 0u32;
+        // SAFETY: valid handle; input and output buffers outlive the call.
+        unsafe {
+            DeviceIoControl(
+                self.handle.as_raw(),
+                FSCTL_GET_NTFS_FILE_RECORD,
+                Some(&input as *const i64 as *const _),
+                mem::size_of::<i64>() as u32,
+                Some(self.buf.as_mut_ptr() as *mut _),
+                self.buf.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+            .ok()?;
+        }
+        let out = self.buf.get(..returned as usize)?;
+        // If the record is not in use, NTFS returns the nearest lower one.
+        let got = u64::from_le_bytes(out.get(0..8)?.try_into().ok()?) & 0x0000_FFFF_FFFF_FFFF;
+        if got != wanted {
+            return None;
+        }
+        let len = u32::from_le_bytes(out.get(8..12)?.try_into().ok()?) as usize;
+        let record = out.get(12..12 + len)?;
+        // The filesystem hands the record over with fixups already applied.
+        let sizes = crate::mft_raw::record_sizes(record)?;
+        Some((sizes.size?, sizes.allocated))
+    }
+}
+
+/// Read every file's size straight from the MFT (requires elevation).
+pub fn scan_sizes(
+    volume_info: &NtfsVolumeInfo,
+    progress: Option<Arc<dyn ScanProgress>>,
+) -> Result<glint_core::types::SizeTable, NtfsError> {
+    use crate::mft_raw::{read_sizes, HandleReader, MftGeometry};
+
+    let device_path = volume_info.device_path();
+    info!(volume = %device_path, "Reading file sizes from the MFT");
+    let start = std::time::Instant::now();
+
+    let handle = open_volume(&device_path)?;
+    let data = get_ntfs_volume_data(&handle)?;
+    let geo = MftGeometry {
+        bytes_per_cluster: data.bytes_per_cluster as u64,
+        bytes_per_record: data.bytes_per_file_record_segment as usize,
+        mft_start_lcn: data.mft_start_lcn,
+        mft_valid_data_length: data.mft_valid_data_length,
+    };
+
+    let mut last = 0u64;
+    let table = read_sizes(&mut HandleReader { handle: &handle }, &geo, &mut |done, total| {
+        if let Some(p) = &progress {
+            if done - last >= 100_000 || done == total {
+                p.on_progress(done, total);
+                last = done;
+            }
+        }
+    })
+    .map_err(|e| match e {
+        NtfsError::MftRead { reason, .. } => NtfsError::MftRead {
+            volume: volume_info.mount_point.clone(),
+            reason,
+        },
+        other => other,
+    })?;
+
+    info!(
+        volume = %volume_info.mount_point,
+        records = table.size.len(),
+        sized = table.known(),
+        mft_mb = geo.mft_valid_data_length >> 20,
+        ms = start.elapsed().as_millis() as u64,
+        "MFT size pass complete"
+    );
+    Ok(table)
 }
 
 /// Fallback: scan using recursive directory enumeration.
@@ -513,9 +686,10 @@ pub fn scan_recursive(
     let mut dirs_scanned = 0u64;
 
     let root = &volume_info.mount_point;
-    let mut stack = vec![root.to_string()];
+    // (directory path, synthetic id of that directory)
+    let mut stack: Vec<(String, Option<FileId>)> = vec![(root.to_string(), None)];
 
-    while let Some(dir_path) = stack.pop() {
+    while let Some((dir_path, dir_id)) = stack.pop() {
         let entries = match fs::read_dir(&dir_path) {
             Ok(e) => e,
             Err(e) => {
@@ -546,7 +720,7 @@ pub fn scan_recursive(
 
             let mut record = FileRecord::new(
                 file_id,
-                None, // We don't track parent IDs in fallback mode
+                dir_id,
                 volume_id.clone(),
                 name,
                 path_str,
@@ -565,7 +739,11 @@ pub fn scan_recursive(
 
             if is_dir {
                 dirs_scanned += 1;
-                stack.push(path.to_string_lossy().to_string());
+                // Don't descend into junctions/symlinks: they alias other
+                // directories and can form cycles.
+                if !metadata.file_type().is_symlink() {
+                    stack.push((path.to_string_lossy().to_string(), Some(file_id)));
+                }
             } else {
                 files_scanned += 1;
             }
@@ -595,6 +773,70 @@ pub fn scan_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw(id: u64, parent: u64, name: &str, is_dir: bool) -> RawFileRecord {
+        RawFileRecord {
+            file_id: FileId::new(id),
+            parent_id: (parent != 0).then(|| FileId::new(parent)),
+            name: name.to_string(),
+            is_dir,
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn memoized_paths_match_reference() {
+        let mut recs = vec![
+            raw(5, 5, ".", true), // NTFS root: its own parent
+            raw(11, 5, "$Extend", true),
+            raw(12, 11, "$RmMetadata", true),
+            raw(13, 12, "Txf", true),
+            raw(20, 5, "Users", true),
+            raw(21, 20, "me", true),
+            raw(22, 21, "notes.txt", false),
+            raw(23, 21, "$weird", true),
+            raw(24, 23, "inside.txt", false),
+            raw(30, 999, "orphan.bin", false), // parent not in the MFT listing
+            raw(31, 0, "noparent", false),
+            raw(40, 41, "loop_a", true), // parent cycle
+            raw(41, 40, "loop_b", true),
+            raw(42, 41, "in_loop.txt", false),
+        ];
+        // A deep chain, listed child-before-parent to exercise the memo order.
+        for d in (0..200u64).rev() {
+            let parent = if d == 0 { 5 } else { 1000 + d - 1 };
+            recs.push(raw(1000 + d, parent, &format!("d{d}"), true));
+        }
+        recs.push(raw(2000, 1199, "deep.txt", false));
+
+        let id_to_index: HashMap<u64, usize> =
+            recs.iter().enumerate().map(|(i, r)| (r.file_id.as_u64(), i)).collect();
+        let mut want: HashMap<u64, String> = HashMap::new();
+        for r in &recs {
+            want.insert(r.file_id.as_u64(), build_single_path(&recs, &id_to_index, r, "C:\\"));
+        }
+
+        let built = build_paths(recs, &VolumeId::new("V"), "C:\\");
+        assert!(built.len() > 200);
+        assert_eq!(built.last().unwrap().path.matches('\\').count(), 201);
+        for r in &built {
+            let id = r.id.as_u64();
+            // Entries inside a parent cycle have no well-defined path;
+            // everything else must match exactly.
+            if (40..=42).contains(&id) {
+                assert!(r.path.starts_with("C:\\") && r.path.ends_with(&r.name), "{}", r.path);
+                continue;
+            }
+            assert_eq!(r.path, want[&id], "file id {id}");
+        }
+        let by_id: HashMap<u64, &FileRecord> = built.iter().map(|r| (r.id.as_u64(), r)).collect();
+        assert_eq!(by_id[&22].path, "C:\\Users\\me\\notes.txt");
+        assert_eq!(by_id[&24].path, "C:\\Users\\me\\inside.txt");
+        assert_eq!(by_id[&13].path, "C:\\Txf");
+        assert_eq!(by_id[&30].path, "C:\\orphan.bin");
+        assert_eq!(by_id[&1100].path.matches('\\').count(), 101);
+        assert!(!by_id.contains_key(&5) && !by_id.contains_key(&23));
+    }
 
     // Note: These tests require administrative privileges to run successfully
 

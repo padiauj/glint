@@ -18,6 +18,32 @@ use crate::types::FileRecord;
 use regex::Regex;
 use std::sync::Arc;
 
+/// The high-level query kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum QueryKind {
+    /// Case-insensitive substring match.
+    Substring,
+    /// Glob/wildcard match.
+    Wildcard,
+    /// Regex match.
+    Regex,
+    /// Exact case-insensitive match.
+    Exact,
+}
+
+/// A minimal, engine-friendly view of a `SearchQuery`.
+///
+/// It is also the wire form of a query: [`SearchQuery::from_plan`] rebuilds
+/// the compiled query on the other side.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QueryPlan {
+    pub kind: QueryKind,
+    /// Original pattern as provided by the user (for substring/wildcard/exact/regex).
+    pub pattern: String,
+    pub search_path: bool,
+    pub filters: Vec<SearchFilter>,
+}
+
 /// A compiled search query ready for matching.
 ///
 /// Queries are compiled once and can be reused for multiple searches.
@@ -32,6 +58,9 @@ pub struct SearchQuery {
 
     /// Whether to search in paths (true) or just filenames (false)
     search_path: bool,
+
+    /// Engine-friendly representation (kept in sync by constructors).
+    plan: QueryPlan,
 }
 
 impl std::fmt::Debug for SearchQuery {
@@ -39,6 +68,7 @@ impl std::fmt::Debug for SearchQuery {
         f.debug_struct("SearchQuery")
             .field("filters", &self.filters)
             .field("search_path", &self.search_path)
+            .field("plan", &self.plan)
             .finish()
     }
 }
@@ -55,10 +85,17 @@ impl SearchQuery {
     /// let query = SearchQuery::substring("readme");
     /// ```
     pub fn substring(pattern: &str) -> Self {
+        let plan = QueryPlan {
+            kind: QueryKind::Substring,
+            pattern: pattern.to_string(),
+            search_path: false,
+            filters: Vec::new(),
+        };
         SearchQuery {
             matcher: Arc::new(SubstringMatcher::new(pattern)),
             filters: Vec::new(),
             search_path: false,
+            plan,
         }
     }
 
@@ -73,10 +110,17 @@ impl SearchQuery {
     /// ```
     pub fn wildcard(pattern: &str) -> Result<Self> {
         let matcher = WildcardMatcher::new(pattern)?;
+        let plan = QueryPlan {
+            kind: QueryKind::Wildcard,
+            pattern: pattern.to_string(),
+            search_path: false,
+            filters: Vec::new(),
+        };
         Ok(SearchQuery {
             matcher: Arc::new(matcher),
             filters: Vec::new(),
             search_path: false,
+            plan,
         })
     }
 
@@ -95,20 +139,48 @@ impl SearchQuery {
                 pattern: pattern.to_string(),
                 reason: e.to_string(),
             })?;
+        let plan = QueryPlan {
+            kind: QueryKind::Regex,
+            pattern: pattern.to_string(),
+            search_path: false,
+            filters: Vec::new(),
+        };
         Ok(SearchQuery {
             matcher: Arc::new(RegexMatcher { regex: re }),
             filters: Vec::new(),
             search_path: false,
+            plan,
         })
     }
 
     /// Create an "exact name" search (case-insensitive).
     pub fn exact(name: &str) -> Self {
+        let plan = QueryPlan {
+            kind: QueryKind::Exact,
+            pattern: name.to_string(),
+            search_path: false,
+            filters: Vec::new(),
+        };
         SearchQuery {
             matcher: Arc::new(ExactMatcher::new(name)),
             filters: Vec::new(),
             search_path: false,
+            plan,
         }
+    }
+
+    /// Rebuild a compiled query from its plan (validates the pattern).
+    pub fn from_plan(plan: &QueryPlan) -> Result<Self> {
+        let mut q = match plan.kind {
+            QueryKind::Substring => SearchQuery::substring(&plan.pattern),
+            QueryKind::Exact => SearchQuery::exact(&plan.pattern),
+            QueryKind::Wildcard => SearchQuery::wildcard(&plan.pattern)?,
+            QueryKind::Regex => SearchQuery::regex(&plan.pattern)?,
+        };
+        for f in &plan.filters {
+            q = q.with_filter(f.clone());
+        }
+        Ok(q.search_in_path(plan.search_path))
     }
 
     /// Add a filter to the query.
@@ -116,13 +188,21 @@ impl SearchQuery {
     /// Filters are applied after pattern matching to further narrow results.
     pub fn with_filter(mut self, filter: SearchFilter) -> Self {
         self.filters.push(filter);
+
+        self.plan.filters = self.filters.clone();
         self
     }
 
     /// Set whether to search in full paths instead of just filenames.
     pub fn search_in_path(mut self, search_path: bool) -> Self {
         self.search_path = search_path;
+        self.plan.search_path = search_path;
         self
+    }
+
+    /// Get an engine-friendly representation of the query.
+    pub fn plan(&self) -> &QueryPlan {
+        &self.plan
     }
 
     /// Check if a record matches this query.
@@ -137,12 +217,27 @@ impl SearchQuery {
         };
 
         // Apply pattern matcher
-        if !self.matcher.matches(text, record) {
+        if !self.matcher.matches(text) {
             return false;
         }
 
         // Apply all filters
         self.filters.iter().all(|f| f.matches(record))
+    }
+
+    /// Run only the pattern matcher against already-lowercased text.
+    ///
+    /// Engines that store names in columnar form use this to avoid building a
+    /// `FileRecord` per candidate; filters are applied separately via
+    /// [`SearchQuery::filters`].
+    #[inline]
+    pub fn matches_text(&self, lowercase_text: &str) -> bool {
+        self.matcher.matches(lowercase_text)
+    }
+
+    /// The filters attached to this query.
+    pub fn filters(&self) -> &[SearchFilter] {
+        &self.filters
     }
 
     /// Check if this query would match everything (empty pattern)
@@ -152,7 +247,7 @@ impl SearchQuery {
 }
 
 /// Filters to narrow search results.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum SearchFilter {
     /// Only match files (not directories)
     FilesOnly,
@@ -226,11 +321,8 @@ impl SearchResult {
 
 /// Trait for pattern matching implementations.
 trait Matcher: Send + Sync {
-    /// Check if the given text matches this pattern.
-    ///
-    /// The `record` parameter is provided for matchers that need additional
-    /// context (though most just use `text`).
-    fn matches(&self, text: &str, record: &FileRecord) -> bool;
+    /// Check if the given (already lowercased) text matches this pattern.
+    fn matches(&self, text: &str) -> bool;
 
     /// Returns true if this matcher matches everything
     fn matches_all(&self) -> bool {
@@ -252,7 +344,7 @@ impl SubstringMatcher {
 }
 
 impl Matcher for SubstringMatcher {
-    fn matches(&self, text: &str, _record: &FileRecord) -> bool {
+    fn matches(&self, text: &str) -> bool {
         if self.pattern_lower.is_empty() {
             return true;
         }
@@ -279,7 +371,7 @@ impl ExactMatcher {
 }
 
 impl Matcher for ExactMatcher {
-    fn matches(&self, text: &str, _record: &FileRecord) -> bool {
+    fn matches(&self, text: &str) -> bool {
         // `text` is already lowercase (name_lower or path_lower)
         text == self.pattern_lower
     }
@@ -323,7 +415,7 @@ impl WildcardMatcher {
 }
 
 impl Matcher for WildcardMatcher {
-    fn matches(&self, text: &str, _record: &FileRecord) -> bool {
+    fn matches(&self, text: &str) -> bool {
         self.regex.is_match(text)
     }
 }
@@ -334,7 +426,7 @@ struct RegexMatcher {
 }
 
 impl Matcher for RegexMatcher {
-    fn matches(&self, text: &str, _record: &FileRecord) -> bool {
+    fn matches(&self, text: &str) -> bool {
         self.regex.is_match(text)
     }
 }
@@ -582,6 +674,7 @@ mod tests {
 
         let mut record = make_record("file.txt", false);
         record.path = "C:\\Users\\test\\file.txt".to_string();
+        record.path_lower = record.path.to_lowercase();
 
         assert!(query.matches(&record));
     }

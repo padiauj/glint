@@ -1,19 +1,17 @@
 //! GUI search state wrapper around glint_core search.
 
-use glint_core::{Index, SearchQuery};
-use glint_core::archive_view::ArchivedView;
-use glint_core::search::SearchResult;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 use crossbeam_channel::{unbounded, Receiver, Sender};
+use glint_core::{SearchEngine, SearchQuery, SearchResult};
+use std::sync::Arc;
 use std::thread;
-use arc_swap::ArcSwap;
+use std::time::{Duration, Instant};
 
 struct SearchRequest {
     id: u64,
+    /// Engine to ask (it can change: local index vs. background service).
+    engine: Arc<dyn SearchEngine>,
     query: SearchQuery,
     max_results: usize,
-    archived: Option<Arc<ArchivedView>>,
 }
 
 struct SearchDone {
@@ -34,8 +32,7 @@ pub struct SearchState {
     pub search_time: Duration,
     pub scroll_to_selected: bool,
     pub error: Option<String>,
-    shared_index: Arc<ArcSwap<Arc<Index>>>,
-    archived_view: Option<Arc<ArchivedView>>,
+    engine: Arc<dyn SearchEngine>,
 
     // Change detection and debounce
     dirty: bool,
@@ -60,46 +57,14 @@ pub struct SearchState {
 }
 
 impl SearchState {
-    pub fn new(index: Arc<Index>) -> Self {
+    pub fn new(engine: Arc<dyn SearchEngine>) -> Self {
         // Spawn background search worker
         let (req_tx, req_rx) = unbounded::<SearchRequest>();
         let (done_tx, done_rx) = unbounded::<SearchDone>();
-        let shared_index = Arc::new(ArcSwap::from(Arc::new(Arc::clone(&index))));
-        let worker_shared = Arc::clone(&shared_index);
         thread::spawn(move || {
             while let Ok(req) = req_rx.recv() {
                 let start = Instant::now();
-                // Load the current index snapshot
-                let idx = worker_shared.load_full();
-                // Prefer archived view if provided
-                let mut results = if let Some(view) = req.archived.clone() {
-                    // Unsafe root reference lives as long as mmap
-                    let root = unsafe { view.root() };
-                    let mut out = Vec::with_capacity(req.max_results);
-                    // Simple linear scan over names (lowercased)
-                    for i in 0..root.is_dir.len() {
-                        let noff = root.name_offsets[i] as usize;
-                        // read cstr from names_blob
-                        let name = cstr_from_bytes_local(&root.names_blob[noff..]);
-                        // Build minimal record for matcher
-                        let rec = glint_core::types::FileRecord::new(
-                            glint_core::types::FileId::new(i as u64 + 1),
-                            None,
-                            glint_core::types::VolumeId::new("V"),
-                            name.to_string(),
-                            String::new(),
-                            root.is_dir[i] != 0,
-                        );
-                        if req.query.matches(&rec) {
-                            out.push(glint_core::search::SearchResult::new(rec, 0));
-                            if out.len() >= req.max_results { break; }
-                        }
-                    }
-                    out
-                } else {
-                    // Default path: use in-memory index
-                    idx.search_limited(&req.query, req.max_results)
-                };
+                let results = req.engine.search_limited(&req.query, req.max_results);
                 let _ = done_tx.send(SearchDone {
                     id: req.id,
                     results,
@@ -120,7 +85,7 @@ impl SearchState {
             search_time: Duration::from_millis(0),
             scroll_to_selected: false,
             error: None,
-            shared_index,
+            engine,
             dirty: false,
             last_input_at: Instant::now(),
             debounce: Duration::from_millis(120),
@@ -136,22 +101,17 @@ impl SearchState {
             latest_applied_id: 0,
             prev_query: String::new(),
             prev_results: Vec::new(),
-            archived_view: None,
         }
     }
 
-    pub fn set_index(&mut self, index: Arc<Index>) {
-        self.shared_index.store(Arc::new(index));
-        self.mark_dirty();
-    }
-
-    pub fn set_archived_view(&mut self, view: Arc<ArchivedView>) {
-        self.archived_view = Some(view);
+    pub fn set_engine(&mut self, engine: Arc<dyn SearchEngine>) {
+        self.engine = engine;
         self.mark_dirty();
     }
 
     fn current_generation(&self) -> u64 {
-        self.shared_index.load().generation()
+        // The index's last-update time changes whenever its contents do.
+        self.engine.stats().last_updated.map(|t| t.timestamp_millis() as u64).unwrap_or(0)
     }
 
     pub fn is_in_flight(&self) -> bool {
@@ -264,7 +224,9 @@ impl SearchState {
             for r in self.prev_results.iter() {
                 if narrowed_query.matches(&r.record) {
                     filtered.push(r.clone());
-                    if filtered.len() >= self.max_results { break; }
+                    if filtered.len() >= self.max_results {
+                        break;
+                    }
                 }
             }
             self.results = filtered;
@@ -277,17 +239,19 @@ impl SearchState {
         self.last_request_id = self.last_request_id.wrapping_add(1);
         let id = self.last_request_id;
         let max_results = self.max_results;
-        let archived = self.archived_view.clone();
-        if self.req_tx.send(SearchRequest { id, query, max_results, archived }).is_ok() {
+        if self
+            .req_tx
+            .send(SearchRequest {
+                id,
+                engine: Arc::clone(&self.engine),
+                query,
+                max_results,
+            })
+            .is_ok()
+        {
             self.in_flight = true;
         }
     }
-}
-
-fn cstr_from_bytes_local(bytes: &[u8]) -> &str {
-    let mut end = 0;
-    while end < bytes.len() && bytes[end] != 0 { end += 1; }
-    std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
 impl SearchState {

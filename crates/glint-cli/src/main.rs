@@ -8,6 +8,7 @@
 //! - `glint query <pattern>` - Search for files matching a pattern
 //! - `glint interactive` - Start interactive TUI mode
 //! - `glint status` - Show index status and statistics
+//! - `glint du [path]` - Show what is using disk space
 //!
 //! ## Example Usage
 //!
@@ -24,6 +25,7 @@
 
 mod app;
 mod commands;
+mod service;
 mod tui;
 
 use clap::{Parser, Subcommand};
@@ -46,6 +48,10 @@ pub struct Cli {
     /// Suppress all output except errors
     #[arg(short, long, global = true)]
     quiet: bool,
+
+    /// Use the per-user index file even if the Glint service is running
+    #[arg(long, global = true)]
+    local: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -108,6 +114,31 @@ enum Commands {
         foreground: bool,
     },
 
+    /// Show what is using disk space (largest folders and files first)
+    Du {
+        /// Directory to analyse (default: the root of every indexed volume)
+        path: Option<String>,
+
+        /// Number of entries to show
+        #[arg(short, long, default_value = "25")]
+        top: usize,
+
+        /// Use logical file sizes instead of space allocated on disk
+        #[arg(short, long)]
+        logical: bool,
+
+        /// Check N sampled files against the filesystem instead of reporting
+        #[arg(long, default_value = "0", hide = true)]
+        verify: usize,
+    },
+
+    /// Install, control or run the background service that keeps the index
+    /// current and answers searches instantly
+    Service {
+        #[command(subcommand)]
+        command: service::ServiceCommand,
+    },
+
     /// Clear the index and all data
     Clear {
         /// Skip confirmation prompt
@@ -137,6 +168,12 @@ impl std::str::FromStr for OutputFormat {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let local = cli.local;
+
+    // The service sets up its own logging (to a file when run by Windows).
+    if let Commands::Service { command } = cli.command {
+        return service::run(command);
+    }
 
     // Setup logging
     let log_level = if cli.quiet {
@@ -162,7 +199,7 @@ fn main() -> anyhow::Result<()> {
 
     // Execute command
     match cli.command {
-        Commands::Index { force, volumes } => commands::index::run(config, force, volumes),
+        Commands::Index { force, volumes } => commands::index::run(config, local, force, volumes),
         Commands::Query {
             pattern,
             limit,
@@ -172,11 +209,13 @@ fn main() -> anyhow::Result<()> {
             path,
             output,
         } => commands::query::run(
-            config, &pattern, limit, files_only, dirs_only, ext, path, output,
+            config, &pattern, limit, files_only, dirs_only, ext, path, output, local,
         ),
-        Commands::Interactive => tui::run(config),
-        Commands::Status => commands::status::run(config),
-        Commands::Watch { foreground } => commands::watch::run(config, foreground),
+        Commands::Interactive => tui::run(config, local),
+        Commands::Status => commands::status::run(config, local),
+        Commands::Watch { foreground } => commands::watch::run(config, local, foreground),
+        Commands::Du { path, top, logical, verify } => commands::du::run(config, local, path, top, logical, verify),
+        Commands::Service { .. } => unreachable!("handled above"),
         Commands::Clear { yes } => commands::clear::run(config, yes),
     }
 }

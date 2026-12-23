@@ -216,6 +216,47 @@ impl Hash for FileRecord {
     }
 }
 
+/// Per-file sizes for a volume, indexed by file record number (`FileId`).
+///
+/// Produced by backends that can read sizes in bulk (the NTFS backend reads
+/// them straight out of the MFT). `u64::MAX` means "unknown".
+#[derive(Debug, Clone, Default)]
+pub struct SizeTable {
+    /// Logical size in bytes (what Explorer shows as "Size").
+    pub size: Vec<u64>,
+    /// Bytes actually allocated on disk ("Size on disk").
+    pub allocated: Vec<u64>,
+}
+
+impl SizeTable {
+    /// Marker for "no size known for this record".
+    pub const UNKNOWN: u64 = u64::MAX;
+
+    /// Create a table with `records` slots, all unknown.
+    pub fn with_len(records: usize) -> Self {
+        SizeTable {
+            size: vec![Self::UNKNOWN; records],
+            allocated: vec![Self::UNKNOWN; records],
+        }
+    }
+
+    /// Look up `(size, allocated)` for a file id.
+    #[inline]
+    pub fn get(&self, id: FileId) -> Option<(u64, u64)> {
+        let i = usize::try_from(id.0).ok()?;
+        let s = *self.size.get(i)?;
+        if s == Self::UNKNOWN {
+            return None;
+        }
+        Some((s, self.allocated.get(i).copied().unwrap_or(Self::UNKNOWN)))
+    }
+
+    /// Number of records with a known size.
+    pub fn known(&self) -> usize {
+        self.size.iter().filter(|&&s| s != Self::UNKNOWN).count()
+    }
+}
+
 /// Statistics about the index
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexStats {

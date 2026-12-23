@@ -88,7 +88,7 @@ impl TuiApp {
             query = query.with_filter(SearchFilter::DirsOnly);
         }
 
-        self.results = self.app.index.search_limited(&query, 1000);
+        self.results = self.app.engine.search_limited(&query, 1000);
         self.last_search_time = start.elapsed();
 
         // Reset selection
@@ -189,10 +189,10 @@ impl TuiApp {
 }
 
 /// Run the TUI application.
-pub fn run(config: Config) -> anyhow::Result<()> {
-    let app = App::new(config)?;
+pub fn run(config: Config, local: bool) -> anyhow::Result<()> {
+    let app = App::new(config, local)?;
 
-    if app.index.is_empty() {
+    if app.engine.stats().total_entries() == 0 {
         eprintln!("Index is empty. Run 'glint index' first.");
         return Ok(());
     }
@@ -383,7 +383,7 @@ mod ui {
 
     /// Draw the status bar.
     fn draw_status_bar(f: &mut Frame, app: &TuiApp, area: Rect) {
-        let stats = app.app.index.stats();
+        let stats = app.app.engine.stats();
 
         let filters = {
             let mut parts = Vec::new();

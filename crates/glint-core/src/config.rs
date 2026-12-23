@@ -249,6 +249,10 @@ impl Config {
 
     /// Get the index directory (from config or default).
     pub fn index_dir(&self) -> Result<PathBuf> {
+        // `GLINT_DATA_DIR` overrides everything (handy for tests and portable use).
+        if let Some(dir) = std::env::var_os("GLINT_DATA_DIR").filter(|d| !d.is_empty()) {
+            return Ok(PathBuf::from(dir));
+        }
         if let Some(ref path) = self.general.index_path {
             Ok(path.clone())
         } else {
@@ -282,22 +286,19 @@ impl Config {
 
     /// Check if a volume should be indexed.
     pub fn should_index_volume(&self, mount_point: &str) -> bool {
+        // "C", "C:" and "C:\" all name the same volume.
+        fn norm(v: &str) -> &str {
+            v.trim_end_matches(['\\', '/', ':'])
+        }
+        let same = |v: &String| norm(mount_point).eq_ignore_ascii_case(norm(v));
+
         // If explicit includes are specified, check them
         if !self.volumes.include.is_empty() {
-            return self
-                .volumes
-                .include
-                .iter()
-                .any(|v| mount_point.eq_ignore_ascii_case(v));
+            return self.volumes.include.iter().any(same);
         }
 
         // Check excludes
-        if self
-            .volumes
-            .exclude
-            .iter()
-            .any(|v| mount_point.eq_ignore_ascii_case(v))
-        {
+        if self.volumes.exclude.iter().any(same) {
             return false;
         }
 

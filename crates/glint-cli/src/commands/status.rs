@@ -4,17 +4,26 @@ use crate::app::App;
 use glint_core::Config;
 
 /// Run the status command.
-pub fn run(config: Config) -> anyhow::Result<()> {
-    let app = App::new(config)?;
+pub fn run(config: Config, local: bool) -> anyhow::Result<()> {
+    let app = App::new(config, local)?;
 
-    let stats = app.index.stats();
-    let volumes = app.index.volume_states();
+    let stats = app.engine.stats();
+    let volumes = app.engine.volume_states();
 
     println!("Glint Index Status");
     println!("==================");
     println!();
 
-    if app.index.is_empty() {
+    match app.service_info() {
+        Some(info) => println!(
+            "Service: running, index kept current{}",
+            info.activity.map(|a| format!(" (busy: {})", a)).unwrap_or_default()
+        ),
+        None => println!("Service: not running (using the local index; see 'glint service install')"),
+    }
+    println!();
+
+    if stats.total_entries() == 0 {
         println!("Index is empty. Run 'glint index' to build the index.");
         return Ok(());
     }
@@ -54,6 +63,13 @@ pub fn run(config: Config) -> anyhow::Result<()> {
             status
         );
 
+        let coverage = app.size_coverage(&vol.info.id);
+        if coverage > 0.0 {
+            println!("    File sizes: known for {:.1}% of files", coverage * 100.0);
+        } else {
+            println!("    File sizes: none (run 'glint index --force' as Administrator)");
+        }
+
         if let Some(ref js) = vol.journal_state {
             println!("    Journal ID: {:016X}", js.journal_id);
             println!("    Last USN:   {}", js.last_usn);
@@ -62,7 +78,11 @@ pub fn run(config: Config) -> anyhow::Result<()> {
 
     // Show data directory
     println!();
-    println!("Data directory: {}", app.config.index_dir()?.display());
+    if app.remote.is_some() {
+        println!("Data directory: {}", glint_core::ipc::service_data_dir().display());
+    } else {
+        println!("Data directory: {}", app.config.index_dir()?.display());
+    }
 
     Ok(())
 }

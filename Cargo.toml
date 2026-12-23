@@ -52,6 +52,9 @@ crossterm = "0.28"
 toml = "0.8"
 directories = "5.0"
 
+# SQLite (bundled) for persistence + FTS
+rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
+
 # Time handling
 chrono = { version = "0.4", features = ["serde"] }
 

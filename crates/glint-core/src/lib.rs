@@ -28,24 +28,31 @@
 //! }
 //! ```
 
+pub mod archive_view;
 pub mod backend;
 pub mod config;
+pub mod flat_engine;
 pub mod error;
 pub mod index;
+pub mod ipc;
 pub mod persistence;
 pub mod search;
+pub mod search_engine;
+pub mod sqlite_engine;
 pub mod types;
-pub mod archive_view;
 
 // Re-export commonly used types
 pub use backend::{ChangeEvent, ChangeHandler, ChangeKind, FileSystemBackend, VolumeInfo};
 pub use config::Config;
 pub use error::{GlintError, Result};
-pub use index::Index;
+pub use flat_engine::{FlatEngine, SizeMetric, SpaceIndex};
+pub use index::{Index, VolumeIndexState};
 pub use persistence::IndexStore;
-pub use search::{SearchFilter, SearchQuery, SearchResult};
-pub use types::{FileId, FileRecord, VolumeId};
+pub use search::{SearchFilter, SearchQuery};
+pub use search_engine::{SearchEngine, SearchResult, TrigramEngine};
+pub use sqlite_engine::SqliteEngine;
+pub use types::{FileId, FileRecord, SizeTable, VolumeId};
 
-// Expose archive module internally
+// Archived index format helpers
 #[allow(dead_code)]
 mod archive;

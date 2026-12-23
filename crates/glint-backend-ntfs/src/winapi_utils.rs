@@ -182,12 +182,15 @@ mod tests {
     fn test_filetime_to_datetime() {
         // Test with a known timestamp
         // January 1, 2020 00:00:00 UTC in FILETIME
-        let ft: i64 = 132224352000000000;
+        // NOTE: FILETIME is 100ns since 1601-01-01T00:00:00Z.
+        // This constant represents 2020-01-01T00:00:00Z.
+        let ft: i64 = 132223104000000000;
         let dt = filetime_to_datetime(ft);
         assert_eq!(dt.year(), 2020);
         assert_eq!(dt.month(), 1);
         assert_eq!(dt.day(), 1);
+        assert_eq!(dt.hour(), 0);
     }
 
-    use chrono::Datelike;
+    use chrono::{Datelike, Timelike};
 }

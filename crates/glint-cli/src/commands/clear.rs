@@ -1,20 +1,31 @@
 //! Clear command - remove all index data.
 
-use glint_core::{Config, IndexStore};
+use glint_core::{Config, FlatEngine};
 use std::io::{self, Write};
 
 /// Run the clear command.
 pub fn run(config: Config, skip_confirm: bool) -> anyhow::Result<()> {
     let data_dir = config.index_dir()?;
-    let store = IndexStore::new(&data_dir);
 
-    if !store.exists() {
-        println!("No index found. Nothing to clear.");
+    // The current index plus files left behind by earlier index formats.
+    let mut files = vec![FlatEngine::index_file_in(&data_dir)];
+    for legacy in ["glint.sqlite", "glint.sqlite-wal", "glint.sqlite-shm", "glint.idx", "glint.idx.bak", "glint.tri", "glint.tri.bak"] {
+        files.push(data_dir.join(legacy));
+    }
+    files.retain(|f| f.exists());
+
+    if files.is_empty() {
+        println!("No index found in {}. Nothing to clear.", data_dir.display());
         return Ok(());
     }
 
     if !skip_confirm {
-        print!("This will delete all index data. Are you sure? [y/N] ");
+        println!("This will delete:");
+        for f in &files {
+            let mb = std::fs::metadata(f).map(|m| m.len() >> 20).unwrap_or(0);
+            println!("  {} ({} MB)", f.display(), mb);
+        }
+        print!("Are you sure? [y/N] ");
         io::stdout().flush()?;
 
         let mut input = String::new();
@@ -26,8 +37,10 @@ pub fn run(config: Config, skip_confirm: bool) -> anyhow::Result<()> {
         }
     }
 
-    store.clear()?;
-    println!("Index cleared.");
+    for f in &files {
+        std::fs::remove_file(f)?;
+        println!("Removed {}", f.display());
+    }
 
     Ok(())
 }

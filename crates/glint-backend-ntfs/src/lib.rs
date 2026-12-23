@@ -27,6 +27,8 @@
 #[cfg(windows)]
 mod mft;
 #[cfg(windows)]
+mod mft_raw;
+#[cfg(windows)]
 mod usn;
 #[cfg(windows)]
 mod volume;
@@ -38,6 +40,8 @@ mod backend;
 
 #[cfg(windows)]
 pub use backend::NtfsBackend;
+#[cfg(windows)]
+pub use mft::SizeProbe;
 
 #[cfg(not(windows))]
 mod stub;

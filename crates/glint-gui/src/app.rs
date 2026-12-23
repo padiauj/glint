@@ -4,12 +4,13 @@ use crate::search::SearchState;
 use crate::service::{self, ServiceStatus};
 use crate::settings::Settings;
 use crate::ui;
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
-use glint_core::{Config, Index, IndexStore};
-use glint_core::archive_view::ArchivedView;
-use crossbeam_channel::{unbounded, Receiver};
-use std::time::{Duration, Instant};
+use crate::space::SpaceState;
+use glint_core::ipc::{self, RemoteEngine};
+use glint_core::{Config, FlatEngine, SearchEngine};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Information about a volume (for UI selection)
 #[derive(Clone)]
@@ -23,8 +24,6 @@ pub struct VolumeInfo {
 /// Main application state
 pub struct GlintApp {
     pub search: SearchState,
-    pub index: Arc<Index>,
-    pub store: IndexStore,
     pub config: Config,
     pub settings: Settings,
     pub available_volumes: Vec<VolumeInfo>,
@@ -36,17 +35,75 @@ pub struct GlintApp {
     pub service_status: ServiceStatus,
     pub enable_service_on_index: bool,
 
-    // Async index loading
-    loading_index: bool,
-    load_started_at: Instant,
-    load_rx: Option<Receiver<Arc<Index>>>,
+    /// The search engine
+    pub engine: Arc<dyn SearchEngine>,
 
-    // Async index building
-    building_index: bool,
-    build_started_at: Instant,
-    build_rx: Option<Receiver<Result<Arc<Index>, String>>>,
-    saving_index: bool,
-    save_rx: Option<Receiver<Result<(), String>>>,
+    /// The same engine, for index-specific operations (save, sizes, space usage)
+    pub index: Arc<FlatEngine>,
+
+    /// Connection to the background service, when it is running. Searches
+    /// then go to the service, whose index is always current.
+    pub remote: Option<Arc<RemoteEngine>>,
+    last_service_probe: Instant,
+    /// When the user asked for the service (install/start) and we are still
+    /// waiting for it to answer.
+    service_wanted_at: Option<Instant>,
+
+    /// With the service in use, the disk usage view works on a snapshot of
+    /// the service's index; this is the load in progress / whether it is loaded.
+    space_sync: Option<Receiver<Result<(), String>>>,
+    pub space_loaded: bool,
+
+    /// A service operation (install/start/stop) running on a worker thread.
+    service_task: Option<Receiver<Result<String, String>>>,
+
+    /// `--build-index` was given: start building once the window is up.
+    build_on_start: bool,
+
+    /// Which main view is showing
+    pub view: View,
+
+    /// Disk usage view state
+    pub space: SpaceState,
+
+    // Async indexing
+    pub indexing: bool,
+    pub index_started_at: Option<Instant>,
+    pub index_progress: Option<IndexProgress>,
+    index_rx: Option<Receiver<IndexWorkerMsg>>,
+}
+
+/// The main views of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Search,
+    DiskUsage,
+}
+
+/// What the index worker is currently doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexPhase {
+    #[default]
+    Scanning,
+    Building,
+    /// Reading file sizes from the MFT; `files_scanned`/`dirs_scanned` hold
+    /// records done / records total.
+    Sizes,
+    Saving,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IndexProgress {
+    pub volume: Option<String>,
+    pub phase: IndexPhase,
+    pub files_scanned: u64,
+    pub dirs_scanned: u64,
+}
+
+enum IndexWorkerMsg {
+    Progress(IndexProgress),
+    Done { total_records: usize, note: Option<String> },
+    Error(String),
 }
 
 impl GlintApp {
@@ -63,24 +120,47 @@ impl GlintApp {
                 .map(|p| p.data_dir().to_path_buf())
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
         });
-        let store = IndexStore::new(&data_dir);
-        // Start with empty index and load asynchronously so UI is instant
-        let index = Arc::new(Index::new());
-        let (tx, rx) = unbounded::<Arc<Index>>();
-        let data_dir_clone = data_dir.clone();
-        std::thread::spawn(move || {
-            let s = IndexStore::new(&data_dir_clone);
-            let loaded = s.load_or_new();
-            let _ = tx.send(Arc::new(loaded));
-        });
-        let status_message = "Loading index from disk...".to_string();
+        // Prefer the background service: it holds a live, always-current
+        // index, so there is nothing to load here. Without it, fall back to
+        // the per-user index file (one sequential read, a fraction of a second).
+        let remote = RemoteEngine::connect().map(Arc::new);
+        if let Some(remote) = &remote {
+            // Status is polled in the background: the UI thread never waits
+            // on the service.
+            let ctx = cc.egui_ctx.clone();
+            remote.start_polling(move || ctx.request_repaint());
+        }
+        let (engine, index): (Arc<dyn SearchEngine>, Arc<FlatEngine>) = match &remote {
+            Some(remote) => (remote.clone(), Arc::new(FlatEngine::at(ipc::service_data_dir()))),
+            None => {
+                let index = Arc::new(FlatEngine::open(&data_dir).unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "Failed to open index, using in-memory index");
+                    FlatEngine::new()
+                }));
+                (index.clone(), index)
+            }
+        };
+        let entries = engine.stats().total_entries();
+        let status_message = if remote.is_some() {
+            format!("Connected to the Glint service - {} entries, live", format_number(entries as usize))
+        } else if entries == 0 {
+            "No index yet - use File > Build Index".to_string()
+        } else {
+            format!("Ready - {} entries indexed", format_number(entries as usize))
+        };
+
+        // `glint-gui --disk-usage [PATH]` opens straight into the space view.
+        let args: Vec<String> = std::env::args().collect();
+        let disk_usage = args.iter().position(|a| a == "--disk-usage");
+        let mut space = SpaceState::default();
+        if let Some(path) = disk_usage.and_then(|i| args.get(i + 1)) {
+            space.open_path(path);
+        }
 
         let service_status = service::get_service_status();
 
         Self {
-            search: SearchState::new(Arc::clone(&index)),
-            index,
-            store,
+            search: SearchState::new(Arc::clone(&engine)),
             config,
             settings,
             available_volumes,
@@ -90,134 +170,208 @@ impl GlintApp {
             show_index_builder: false,
             status_message,
             service_status,
-            enable_service_on_index: true,
-            loading_index: true,
-            load_started_at: Instant::now(),
-            load_rx: Some(rx),
-            building_index: false,
-            build_started_at: Instant::now(),
-            build_rx: None,
-            saving_index: false,
-            save_rx: None,
+            // `--build-index local` indexes in this process instead of via the service.
+            enable_service_on_index: !args.windows(2).any(|w| w[0] == "--build-index" && w[1] == "local"),
+            engine,
+            index,
+            remote,
+            last_service_probe: Instant::now(),
+            service_wanted_at: None,
+            space_sync: None,
+            space_loaded: false,
+            service_task: None,
+            build_on_start: args.iter().any(|a| a == "--build-index"),
+            view: if disk_usage.is_some() { View::DiskUsage } else { View::Search },
+            space,
+
+            indexing: false,
+            index_started_at: None,
+            index_progress: None,
+            index_rx: None,
         }
     }
 
+    /// Notice the service starting or stopping and switch engines to match.
+    fn follow_service(&mut self, ctx: &egui::Context) {
+        // While we wait for the service to appear (e.g. it is being
+        // installed), keep checking even if the user does nothing.
+        if self.remote.is_none() && (self.service_task.is_some() || self.awaiting_service()) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let interval = if self.remote.is_none() && self.awaiting_service() { 1 } else { 3 };
+        if self.indexing || self.last_service_probe.elapsed() < Duration::from_secs(interval) {
+            return;
+        }
+        self.last_service_probe = Instant::now();
+
+        match &self.remote {
+            None => {
+                let Some(remote) = RemoteEngine::connect().map(Arc::new) else { return };
+                let repaint = ctx.clone();
+                remote.start_polling(move || repaint.request_repaint());
+                self.service_wanted_at = None;
+                self.engine = remote.clone();
+                self.index = Arc::new(FlatEngine::at(ipc::service_data_dir()));
+                self.remote = Some(remote);
+                self.status_message = "Connected to the Glint service - results are live".to_string();
+            }
+            Some(remote) if !remote.is_alive() => {
+                let data_dir = self.config.index_dir().unwrap_or_else(|_| ".".into());
+                let index = Arc::new(FlatEngine::open(&data_dir).unwrap_or_else(|_| FlatEngine::new()));
+                self.engine = index.clone();
+                self.index = index;
+                self.remote = None;
+                self.status_message = "The Glint service stopped - using the local index".to_string();
+            }
+            Some(_) => return,
+        }
+        self.space_loaded = false;
+        self.space_sync = None;
+        self.search.set_engine(Arc::clone(&self.engine));
+        self.refresh_service_status();
+    }
+
+    /// With the service in use, load a snapshot of its index for the disk
+    /// usage view (the service writes it out first so it is up to date).
+    fn sync_space_snapshot(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.space_sync {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.space_sync = None;
+                    self.space_loaded = true;
+                    if let Err(e) = result {
+                        self.status_message = format!("Could not load disk usage data: {}", e);
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(_) => self.space_sync = None,
+            }
+            return;
+        }
+        let Some(remote) = self.remote.clone() else { return };
+        if self.space_loaded || self.view != View::DiskUsage {
+            return;
+        }
+        let (tx, rx) = unbounded();
+        let (index, ctx) = (Arc::clone(&self.index), ctx.clone());
+        std::thread::spawn(move || {
+            let result = remote
+                .flush()
+                .map_err(|e| e.to_string())
+                .and_then(|_| index.reload().map_err(|e| e.to_string()));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.space_sync = Some(rx);
+    }
+
+    /// Whether disk usage data is being fetched from the service.
+    pub fn space_syncing(&self) -> bool {
+        self.space_sync.is_some()
+    }
+
     pub fn reload_index(&mut self) {
-        self.index = Arc::new(self.store.load_or_new());
-        self.search.set_index(Arc::clone(&self.index));
-        let count = self.index.len();
-        self.status_message = format!("Index reloaded: {} files", format_number(count));
+        if self.remote.is_some() {
+            // Search is always live; only the disk usage snapshot can be stale.
+            self.space_loaded = false;
+            self.search.mark_dirty();
+            self.status_message = "Results are live from the Glint service".to_string();
+            return;
+        }
+        // Pick up whatever is on disk now.
         self.search.clear();
+        self.status_message = match self.index.reload() {
+            Ok(()) => format!(
+                "Index reloaded - {} entries",
+                format_number(self.engine.stats().total_entries() as usize)
+            ),
+            Err(e) => format!("Failed to reload index: {}", e),
+        };
+        self.search.mark_dirty();
     }
 
     pub fn refresh_service_status(&mut self) {
         self.service_status = service::get_service_status();
     }
 
-    pub fn toggle_service(&mut self) {
-        if !service::is_elevated() {
-            let operation = match self.service_status {
-                ServiceStatus::NotInstalled => "install",
-                ServiceStatus::Stopped => "start",
-                ServiceStatus::Running => "stop",
-                ServiceStatus::Unknown => return,
-            };
+    /// True for a while after the user asked for the service to be installed
+    /// or started, until it answers.
+    fn awaiting_service(&self) -> bool {
+        self.service_wanted_at.is_some_and(|t| t.elapsed() < Duration::from_secs(180))
+    }
 
-            if let Err(e) = service::request_elevation_for_service(operation) {
-                self.status_message = format!("Failed to request elevation: {}", e);
-            } else {
-                self.status_message = "Requesting administrator privileges...".to_string();
-            }
-        } else {
-            match service::toggle_service() {
-                Ok(new_status) => {
-                    self.service_status = new_status;
-                    self.status_message = format!("Service is now {}", new_status);
+    /// Install, start or stop the service without ever blocking the UI.
+    ///
+    /// Elevated: the work runs on a worker thread. Not elevated: Windows shows
+    /// its consent prompt for the command-line tool, which does the work in
+    /// its own process. Either way this returns immediately.
+    ///
+    /// Returns whether the operation was started.
+    pub fn service_operation(&mut self, operation: &'static str, ctx: &egui::Context) -> bool {
+        if self.service_task.is_some() {
+            self.status_message = "A service operation is already in progress...".to_string();
+            return false;
+        }
+        if operation != "stop" && operation != "uninstall" {
+            self.service_wanted_at = Some(Instant::now());
+        }
+
+        if !service::is_elevated() {
+            return match service::request_elevation_for_service(operation) {
+                Ok(()) => {
+                    self.status_message = "Waiting for administrator approval...".to_string();
+                    true
                 }
                 Err(e) => {
-                    self.status_message = format!("Service toggle failed: {}", e);
+                    self.service_wanted_at = None;
+                    self.status_message = format!("Could not {} the service: {}", operation, e);
+                    false
                 }
+            };
+        }
+
+        self.status_message = format!("Service {} in progress...", operation);
+        let (tx, rx) = unbounded();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = service::run_cli(operation)
+                .map(|_| format!("Service {} done", operation))
+                .map_err(|e| format!("Service {} failed: {}", operation, e));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.service_task = Some(rx);
+        true
+    }
+
+    fn poll_service_task(&mut self) {
+        let Some(rx) = &self.service_task else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.service_task = None;
+                self.status_message = match result {
+                    Ok(message) => message,
+                    Err(message) => {
+                        self.service_wanted_at = None;
+                        message
+                    }
+                };
+                self.refresh_service_status();
+                self.last_service_probe = Instant::now() - Duration::from_secs(10);
             }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(_) => self.service_task = None,
         }
     }
 
-    /// Index selected volumes (Windows NTFS)
-    pub fn index_volumes(&mut self) {
-        let volumes: Vec<char> = self
-            .available_volumes
-            .iter()
-            .filter(|v| v.selected)
-            .map(|v| v.letter)
-            .collect();
-
-        if volumes.is_empty() {
-            self.status_message = "No volumes selected".to_string();
-            return;
-        }
-
-        self.status_message = format!("Indexing volumes: {:?}...", volumes);
-
-        #[cfg(windows)]
-        {
-            use glint_backend_ntfs::NtfsBackend;
-            use glint_core::backend::FileSystemBackend;
-
-            let backend = NtfsBackend::new();
-            let new_index = Index::new();
-            let mut total_records = 0usize;
-
-            match backend.list_volumes() {
-                Ok(all_volumes) => {
-                    for volume in all_volumes {
-                        let mount_letter = volume
-                            .mount_point
-                            .chars()
-                            .next()
-                            .map(|c| c.to_ascii_uppercase());
-
-                        if let Some(letter) = mount_letter {
-                            if volumes.contains(&letter) {
-                                match backend.full_scan(&volume, None) {
-                                    Ok(records) => {
-                                        total_records += records.len();
-                                        new_index.add_volume_records(&volume, records);
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            volume = %volume.mount_point,
-                                            error = %e,
-                                            "Failed to scan volume"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.status_message = format!("Failed to enumerate volumes: {}", e);
-                    return;
-                }
-            }
-
-            self.index = Arc::new(new_index);
-            self.search.set_index(Arc::clone(&self.index));
-            if let Err(e) = self.store.save(&self.index) {
-                self.status_message = format!(
-                    "Indexed {} files but failed to save: {}",
-                    format_number(total_records),
-                    e
-                );
-            } else {
-                self.status_message =
-                    format!("Successfully indexed {} files", format_number(total_records));
-            }
-        }
-
-        #[cfg(not(windows))]
-        {
-            self.status_message = "NTFS indexing only available on Windows".to_string();
-        }
+    pub fn toggle_service(&mut self, ctx: &egui::Context) {
+        let operation = match self.service_status {
+            ServiceStatus::NotInstalled => "install",
+            ServiceStatus::Stopped => "start",
+            ServiceStatus::Running => "stop",
+            ServiceStatus::Unknown => return,
+        };
+        self.service_operation(operation, ctx);
     }
 }
 
@@ -226,33 +380,66 @@ impl eframe::App for GlintApp {
         // Poll async search results first
         self.search.poll_results();
 
-        // Poll async index loader and update status bar with progress
-        if self.loading_index {
-            if let Some(rx) = &self.load_rx {
-                match rx.try_recv() {
-                    Ok(new_index) => {
-                        self.index = new_index;
-                        self.search.set_index(Arc::clone(&self.index));
-                        // Try to open zero-copy archived view (if v3 exists)
-                        if let Ok(view) = ArchivedView::open(self.store.index_path()) {
-                            self.search.set_archived_view(Arc::new(view));
-                        }
-                        let count = self.index.len();
-                        self.status_message = if count > 0 {
-                            format!("{} files indexed", format_number(count))
-                        } else {
-                            "No index found. Click 'Build Index' to get started.".to_string()
-                        };
-                        self.show_index_builder = count == 0;
-                        self.loading_index = false;
-                        self.load_rx = None;
+        if std::mem::take(&mut self.build_on_start) {
+            self.show_index_builder = true;
+            self.start_index_build(ctx);
+        }
+
+        self.poll_service_task();
+        self.follow_service(ctx);
+        match self.remote.as_ref().and_then(|r| r.info()).and_then(|i| i.activity) {
+            Some(activity) => {
+                // e.g. a rescan: wait for it to finish before taking a snapshot.
+                self.status_message = format!("Glint service: {}...", activity);
+                self.space_loaded = false;
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            None => self.sync_space_snapshot(ctx),
+        }
+
+        // Poll async index build progress
+        if self.index_rx.is_some() {
+            let rx = self.index_rx.take().unwrap();
+            let mut keep_rx = true;
+
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    IndexWorkerMsg::Progress(p) => {
+                        self.index_progress = Some(p);
+                        self.status_message = "Indexing...".to_string();
                     }
-                    Err(_) => {
-                        let secs = self.load_started_at.elapsed().as_secs_f32();
-                        self.status_message = format!("Loading index... {:.1}s", secs);
-                        ctx.request_repaint_after(Duration::from_millis(150));
+                    IndexWorkerMsg::Done { total_records, note } => {
+                        self.indexing = false;
+                        keep_rx = false;
+                        let secs = self.index_started_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                        self.index_progress = None;
+                        self.index_started_at = None;
+                        self.status_message = format!(
+                            "Indexed {} entries in {:.1}s{}",
+                            format_number(total_records),
+                            secs,
+                            note.map(|n| format!(" - {}", n)).unwrap_or_default()
+                        );
+                        self.show_index_builder = false;
+                        self.search.clear();
+                        self.search.mark_dirty();
+                    }
+                    IndexWorkerMsg::Error(e) => {
+                        self.indexing = false;
+                        keep_rx = false;
+                        self.index_progress = None;
+                        self.index_started_at = None;
+                        self.status_message = format!("Indexing failed: {}", e);
                     }
                 }
+            }
+
+            if keep_rx {
+                self.index_rx = Some(rx);
+            }
+
+            if self.indexing {
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
         if self.dark_mode {
@@ -264,9 +451,17 @@ impl eframe::App for GlintApp {
         handle_shortcuts(ctx, self);
 
         ui::menu_bar(ctx, self);
-        ui::top_panel(ctx, self);
-        ui::bottom_panel(ctx, self);
-        ui::central_panel(ctx, self);
+        match self.view {
+            View::Search => {
+                ui::top_panel(ctx, self);
+                ui::bottom_panel(ctx, self);
+                ui::central_panel(ctx, self);
+            }
+            View::DiskUsage => {
+                ui::bottom_panel(ctx, self);
+                crate::space::panel(ctx, self);
+            }
+        }
 
         if self.show_settings {
             ui::settings_window(ctx, self);
@@ -278,73 +473,12 @@ impl eframe::App for GlintApp {
             ui::index_builder_window(ctx, self);
         }
 
-        // Poll async index build
-        if self.building_index {
-            if let Some(rx) = &self.build_rx {
-                match rx.try_recv() {
-                    Ok(Ok(new_index)) => {
-                        self.index = new_index;
-                        self.search.set_index(Arc::clone(&self.index));
-                        let count = self.index.len();
-                        self.status_message = format!("Indexed {} files. Saving...", format_number(count));
-                        self.building_index = false;
-
-                        // Save asynchronously
-                        let index_for_save = Arc::clone(&self.index);
-                        let base_dir = self.store.index_path().parent().map(|p| p.to_path_buf());
-                        if let Some(dir) = base_dir {
-                            let (stx, srx) = unbounded::<Result<(), String>>();
-                            self.save_rx = Some(srx);
-                            self.saving_index = true;
-                            std::thread::spawn(move || {
-                                let store = IndexStore::new(&dir);
-                                let res = store.save(&index_for_save).map_err(|e| e.to_string());
-                                let _ = stx.send(res);
-                            });
-                        } else {
-                            self.status_message = "Indexed, but failed to resolve save path".to_string();
-                        }
-                    }
-                    Ok(Err(msg)) => {
-                        self.status_message = msg;
-                        self.building_index = false;
-                    }
-                    Err(_) => {
-                        let secs = self.build_started_at.elapsed().as_secs_f32();
-                        self.status_message = format!("Indexing... {:.1}s", secs);
-                        ctx.request_repaint_after(Duration::from_millis(150));
-                    }
-                }
-            }
-        }
-
-        // Poll async save
-        if self.saving_index {
-            if let Some(rx) = &self.save_rx {
-                match rx.try_recv() {
-                    Ok(Ok(())) => {
-                        self.status_message = "Index saved".to_string();
-                        self.saving_index = false;
-                        self.save_rx = None;
-                    }
-                    Ok(Err(msg)) => {
-                        self.status_message = format!("Save failed: {}", msg);
-                        self.saving_index = false;
-                        self.save_rx = None;
-                    }
-                    Err(_) => {
-                        // throttle repaint
-                        ctx.request_repaint_after(Duration::from_millis(150));
-                    }
-                }
-            }
-        }
     }
 }
 
 impl GlintApp {
     /// Start building index asynchronously for selected volumes
-    pub fn start_index_build(&mut self) {
+    pub fn start_index_build(&mut self, ctx: &egui::Context) {
         let volumes: Vec<char> = self
             .available_volumes
             .iter()
@@ -362,55 +496,198 @@ impl GlintApp {
             self.status_message = format!("Failed to save settings: {}", e);
         }
 
-        let (tx, rx) = unbounded::<Result<Arc<Index>, String>>();
-        self.build_rx = Some(rx);
-        self.building_index = true;
-        self.build_started_at = Instant::now();
-        self.status_message = format!("Indexing volumes: {:?}...", volumes);
+        if self.indexing {
+            self.status_message = "Index already running...".to_string();
+            return;
+        }
 
+        // The service owns the index when it is running: have it rescan.
+        // (Sent from a worker thread; the UI never waits on the service.)
+        if let Some(remote) = self.remote.clone() {
+            std::thread::spawn(move || {
+                if let Err(e) = remote.rescan() {
+                    tracing::warn!(error = %e, "Could not ask the service to rescan");
+                }
+            });
+            self.status_message = "Asked the Glint service to rescan...".to_string();
+            self.show_index_builder = false;
+            return;
+        }
+
+        // With the background service requested, let it do the indexing: it
+        // runs with the rights needed to read the MFT (seconds instead of a
+        // minutes-long directory walk) and keeps the result current.
+        if self.enable_service_on_index {
+            self.refresh_service_status();
+            let operation = match self.service_status {
+                ServiceStatus::NotInstalled => Some("install"),
+                ServiceStatus::Stopped => Some("start"),
+                ServiceStatus::Running => {
+                    // Running but not answering yet: just wait for it.
+                    self.service_wanted_at = Some(Instant::now());
+                    self.status_message = "Waiting for the Glint service...".to_string();
+                    None
+                }
+                ServiceStatus::Unknown => None,
+            };
+            let started = match operation {
+                Some(operation) => self.service_operation(operation, ctx),
+                None => self.service_status == ServiceStatus::Running,
+            };
+            if started {
+                self.show_index_builder = false;
+                return;
+            }
+            // The service could not be used (declined, or its program is
+            // missing): fall through and index here instead.
+        }
+
+        self.status_message = format!("Indexing volumes: {:?}...", volumes);
+        self.indexing = true;
+        self.index_started_at = Some(Instant::now());
+        self.index_progress = Some(IndexProgress::default());
+
+        let (tx, rx) = unbounded::<IndexWorkerMsg>();
+        self.index_rx = Some(rx);
+
+        // Share engine with worker
+        let index = Arc::clone(&self.index);
+        let ctx = ctx.clone();
+        let selected_letters = volumes.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
             {
                 use glint_backend_ntfs::NtfsBackend;
-                use glint_core::{backend::FileSystemBackend, Index};
+                use glint_core::backend::{FileSystemBackend, ScanProgress};
 
-                let backend = NtfsBackend::new();
-                let new_index = Index::new();
-                match backend.list_volumes() {
-                    Ok(all) => {
-                        for volume in all {
-                            let mount_letter = volume
-                                .mount_point
-                                .chars()
-                                .next()
-                                .map(|c| c.to_ascii_uppercase());
-                            if let Some(letter) = mount_letter {
-                                if volumes.contains(&letter) {
-                                    match backend.full_scan(&volume, None) {
-                                        Ok(records) => {
-                                            new_index.add_volume_records(&volume, records);
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(Err(format!(
-                                                "Failed to scan {}: {}",
-                                                volume.mount_point, e
-                                            )));
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let _ = tx.send(Ok(Arc::new(new_index)));
+                struct ChanProgress {
+                    tx: Sender<IndexWorkerMsg>,
+                    volume: String,
+                    phase: IndexPhase,
+                    ctx: egui::Context,
+                }
+
+                impl ScanProgress for ChanProgress {
+                    fn on_progress(&self, files_scanned: u64, dirs_scanned: u64) {
+                        let _ = self.tx.send(IndexWorkerMsg::Progress(IndexProgress {
+                            volume: Some(self.volume.clone()),
+                            phase: self.phase,
+                            files_scanned,
+                            dirs_scanned,
+                        }));
+                        self.ctx.request_repaint();
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(format!("Failed to enumerate volumes: {}", e)));
+
+                    fn on_complete(&self, total_files: u64, total_dirs: u64) {
+                        self.on_progress(total_files, total_dirs);
                     }
                 }
+
+                let backend = NtfsBackend::new();
+                let mut total_records = 0usize;
+                let mut note: Option<String> = None;
+
+                let all_volumes = match backend.list_volumes() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.send(IndexWorkerMsg::Error(e.to_string()));
+                        return;
+                    }
+                };
+
+                for volume in all_volumes {
+                    let mount_letter = volume
+                        .mount_point
+                        .chars()
+                        .next()
+                        .map(|c| c.to_ascii_uppercase());
+                    if mount_letter.is_none() {
+                        continue;
+                    }
+                    let letter = mount_letter.unwrap();
+                    if !selected_letters.contains(&letter) {
+                        tracing::debug!(volume=%volume.mount_point, selected=?selected_letters, "Skipping volume (not selected)");
+                        continue;
+                    }
+
+                    // NOTE: Historically, volume selection is by drive letter.
+                    // `Config::should_index_volume` may use a different identifier and can
+                    // inadvertently skip selected drives. The GUI already enforces selection,
+                    // so we don't additionally gate here.
+                    tracing::info!(volume=%volume.mount_point, volume_id=%volume.id, "Starting scan for selected volume");
+
+                    // Note the journal position before scanning so the watcher
+                    // can replay anything that changes during the scan.
+                    let mut volume = volume;
+                    if let Ok(state) = backend.get_journal_state(&volume) {
+                        volume.journal_state = state;
+                    }
+
+                    let phase = |phase: IndexPhase| -> Arc<dyn ScanProgress> {
+                        Arc::new(ChanProgress {
+                            tx: tx.clone(),
+                            volume: volume.mount_point.clone(),
+                            phase,
+                            ctx: ctx.clone(),
+                        })
+                    };
+
+                    let records = match backend.full_scan(&volume, Some(phase(IndexPhase::Scanning))) {
+                        Ok(records) => records,
+                        Err(e) => {
+                            let _ = tx.send(IndexWorkerMsg::Error(format!(
+                                "Failed to scan {}: {}",
+                                volume.mount_point, e
+                            )));
+                            return;
+                        }
+                    };
+                    tracing::info!(volume=%volume.mount_point, records=records.len(), "Scan produced records");
+                    total_records += records.len();
+                    let had_sizes = records.iter().any(|r| r.size.is_some());
+
+                    phase(IndexPhase::Building).on_progress(0, 0);
+                    index.add_volume_records(&volume, records);
+
+                    // File sizes come straight from the MFT (needs Administrator).
+                    if !had_sizes {
+                        match backend.scan_sizes(&volume, Some(phase(IndexPhase::Sizes))) {
+                            Ok(table) => {
+                                index.apply_sizes(&volume.id, &table);
+                            }
+                            Err(e) => {
+                                tracing::warn!(volume=%volume.mount_point, error=%e, "No file sizes");
+                                note = Some(format!("file sizes unavailable ({})", e));
+                            }
+                        }
+                    }
+                }
+
+                let _ = tx.send(IndexWorkerMsg::Progress(IndexProgress {
+                    volume: None,
+                    phase: IndexPhase::Saving,
+                    ..Default::default()
+                }));
+                if let Err(e) = index.save() {
+                    tracing::error!(error=%e, "Failed to save index");
+                    note = Some(format!("could not save index: {}", e));
+                }
+
+                // If no volumes were scanned (e.g. filtered out), report engine stats.
+                let total_records = if total_records == 0 {
+                    index.stats().total_entries() as usize
+                } else {
+                    total_records
+                };
+
+                let _ = tx.send(IndexWorkerMsg::Done { total_records, note });
+                ctx.request_repaint();
             }
             #[cfg(not(windows))]
             {
-                let _ = tx.send(Err("NTFS indexing only available on Windows".to_string()));
+                let _ = tx.send(IndexWorkerMsg::Error(
+                    "NTFS indexing only available on Windows".to_string(),
+                ));
             }
         });
     }
@@ -473,7 +750,9 @@ pub fn format_size(bytes: u64) -> String {
 fn detect_ntfs_volumes(previously_selected: &[char]) -> Vec<VolumeInfo> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW};
+    use windows::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
+    };
 
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_REMOVABLE: u32 = 2;

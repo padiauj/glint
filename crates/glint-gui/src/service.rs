@@ -90,17 +90,46 @@ mod windows_service {
         }
     }
 
-    /// Get the service executable path
-    fn get_service_exe_path() -> io::Result<PathBuf> {
-        let install_dir = std::env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("Programs")
-            .join("Glint");
+    /// Find the `glint.exe` command-line tool, which implements the service.
+    fn cli_path() -> io::Result<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("glint.exe"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("Programs").join("Glint").join("glint.exe"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("Glint").join("glint.exe"));
+        }
+        candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "glint.exe (the command-line tool that runs the service) was not found next to glint-gui.exe",
+            )
+        })
+    }
 
-        // For now, use the CLI exe for the service
-        // In the future, we might have a dedicated service exe
-        Ok(install_dir.join("glint.exe"))
+    /// Run `glint.exe service <operation>` and wait for it.
+    ///
+    /// This can take a while (installing waits for the service to come up):
+    /// never call it on the UI thread.
+    pub fn run_cli(operation: &str) -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new(cli_path()?)
+            .args(["service", operation])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let reason = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed").trim().to_string();
+            Err(io::Error::new(io::ErrorKind::Other, reason))
+        }
     }
 
     /// Get current service status
@@ -147,7 +176,11 @@ mod windows_service {
         }
     }
 
-    /// Install the background service
+    /// Install and start the background service.
+    ///
+    /// The command-line tool does the work: it copies itself to Program Files
+    /// (so the service binary cannot be modified without admin rights),
+    /// registers the service and starts it.
     pub fn install_service() -> io::Result<()> {
         if !is_elevated() {
             return Err(io::Error::new(
@@ -155,78 +188,12 @@ mod windows_service {
                 "Administrator privileges required to install service",
             ));
         }
-
-        let exe_path = get_service_exe_path()?;
-        if !exe_path.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Service executable not found: {:?}", exe_path),
-            ));
-        }
-
-        // Service command: glint.exe watch --service
-        let service_command = format!("\"{}\" watch --service", exe_path.to_string_lossy());
-
-        unsafe {
-            let sc_manager = OpenSCManagerW(
-                PCWSTR(ptr::null()),
-                PCWSTR(ptr::null()),
-                SC_MANAGER_ALL_ACCESS,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-
-            let service_name = to_wide(SERVICE_NAME);
-            let display_name = to_wide(SERVICE_DISPLAY_NAME);
-            let binary_path = to_wide(&service_command);
-
-            let service = CreateServiceW(
-                sc_manager,
-                PCWSTR(service_name.as_ptr()),
-                PCWSTR(display_name.as_ptr()),
-                SERVICE_ALL_ACCESS,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START, // Start automatically on boot
-                SERVICE_ERROR_NORMAL,
-                PCWSTR(binary_path.as_ptr()),
-                PCWSTR(ptr::null()),
-                None,
-                PCWSTR(ptr::null()),
-                PCWSTR(ptr::null()), // LocalSystem account
-                PCWSTR(ptr::null()),
-            );
-
-            if let Err(e) = service {
-                let _ = CloseServiceHandle(sc_manager);
-                return Err(io::Error::new(io::ErrorKind::Other, e.to_string()));
-            }
-            let service = service.unwrap();
-
-            // Set service description via registry
-            let _ = set_service_description();
-
-            let _ = CloseServiceHandle(service);
-            let _ = CloseServiceHandle(sc_manager);
-        }
-
+        run_cli("install")?;
         info!("Installed service: {}", SERVICE_NAME);
         Ok(())
     }
 
-    /// Set service description in registry
-    fn set_service_description() -> io::Result<()> {
-        use winreg::enums::*;
-        use winreg::RegKey;
-
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        let key = hklm.open_subkey_with_flags(
-            format!(r"SYSTEM\CurrentControlSet\Services\{}", SERVICE_NAME),
-            KEY_WRITE,
-        )?;
-        key.set_value("Description", &SERVICE_DESCRIPTION)?;
-        Ok(())
-    }
-
-    /// Uninstall the background service
+    /// Stop and remove the background service.
     pub fn uninstall_service() -> io::Result<()> {
         if !is_elevated() {
             return Err(io::Error::new(
@@ -234,42 +201,7 @@ mod windows_service {
                 "Administrator privileges required to uninstall service",
             ));
         }
-
-        // Stop service first if running
-        let _ = stop_service();
-
-        unsafe {
-            let sc_manager = OpenSCManagerW(
-                PCWSTR(ptr::null()),
-                PCWSTR(ptr::null()),
-                SC_MANAGER_ALL_ACCESS,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-
-            let service_name = to_wide(SERVICE_NAME);
-            let service = OpenServiceW(
-                sc_manager,
-                PCWSTR(service_name.as_ptr()),
-                SERVICE_ALL_ACCESS,
-            );
-
-            if let Err(e) = service {
-                let _ = CloseServiceHandle(sc_manager);
-                // If service doesn't exist, that's fine
-                return Ok(());
-            }
-            let service = service.unwrap();
-
-            let result = DeleteService(service);
-
-            let _ = CloseServiceHandle(service);
-            let _ = CloseServiceHandle(sc_manager);
-
-            if let Err(e) = result {
-                return Err(io::Error::new(io::ErrorKind::Other, e.to_string()));
-            }
-        }
-
+        run_cli("uninstall")?;
         info!("Uninstalled service: {}", SERVICE_NAME);
         Ok(())
     }
@@ -342,8 +274,7 @@ mod windows_service {
     pub fn toggle_service() -> io::Result<ServiceStatus> {
         match get_service_status() {
             ServiceStatus::NotInstalled => {
-                install_service()?;
-                start_service()?;
+                install_service()?; // also starts it
                 Ok(ServiceStatus::Running)
             }
             ServiceStatus::Stopped => {
@@ -366,11 +297,11 @@ mod windows_service {
         use std::process::Command;
         use windows::core::PCWSTR;
         use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-        let current_exe = std::env::current_exe()?;
-        let exe_path = to_wide(&current_exe.to_string_lossy());
-        let params = to_wide(&format!("--service-{}", operation));
+        // Elevate the command-line tool directly; it needs no window.
+        let exe_path = to_wide(&cli_path()?.to_string_lossy());
+        let params = to_wide(&format!("service {}", operation));
         let verb = to_wide("runas");
 
         unsafe {
@@ -380,7 +311,7 @@ mod windows_service {
                 PCWSTR(exe_path.as_ptr()),
                 PCWSTR(params.as_ptr()),
                 PCWSTR(ptr::null()),
-                SW_SHOWNORMAL,
+                SW_HIDE,
             );
 
             // ShellExecuteW returns > 32 on success
@@ -454,6 +385,14 @@ pub fn stop_service() -> std::io::Result<()> {
 
 #[cfg(not(windows))]
 pub fn toggle_service() -> std::io::Result<ServiceStatus> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Service not supported on this platform",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn run_cli(_operation: &str) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Service not supported on this platform",
